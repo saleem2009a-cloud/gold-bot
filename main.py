@@ -747,11 +747,15 @@ def camarilla(h1):
         return None
     prev = h1[days == keys[-2]]
     H, L, C = float(prev["High"].max()), float(prev["Low"].min()), float(prev["Close"].iloc[-1])
+    return cam_levels(H, L, C, keys[-1])
+
+
+def cam_levels(H, L, C, day=None):
     rg = H - L
     if rg <= 0:
         return None
     k = rg * 1.1
-    return {"day": keys[-1], "H": H, "L": L, "C": C,
+    return {"day": day, "H": H, "L": L, "C": C,
             "R4": C + k / 2, "R3": C + k / 4, "R2": C + k / 6, "R1": C + k / 12,
             "S1": C - k / 12, "S2": C - k / 6, "S3": C - k / 4, "S4": C - k / 2}
 
@@ -784,7 +788,7 @@ def cam_text(lv, p=None, t_d1=None):
     return s
 
 
-def cam_check(price, h1, t_d1=0):
+def cam_check(price, h1, t_d1=0, m15=None):
     """بيبعت المستويات مع بداية كل يوم، وتنبيه لما السعر يوصل R3/S3 أو يخترق R4/S4.
     تنبيهات للمتابعة بس، مو توصيات دخول."""
     if not cam["on"]:
@@ -838,6 +842,157 @@ def cam_check(price, h1, t_d1=0):
         nb = news_block()
         send(m + (f"\n📰 انتبه: خبر قوي قريب ({nb['title']})." if nb else "")
              + "\n(تنبيه مستوى للمتابعة، مو توصية)")
+    spring_check(m15, lv, t_d1)
+
+
+# ---------------- Spring / Upthrust (فكرة وايكوف) على R3/S3 كامارلا ----------------
+# بدل "السعر وصل S3، راقب شمعة رفض": البوت بيستنى الرفض بنفسه على شمعة 15 دقيقة مكتملة.
+spring = {"on": os.getenv("SPRING_ON", "1") == "1",
+          "trend_only": os.getenv("SPRING_TREND_ONLY", "0") == "1", "bar": None}
+
+
+def spring_eval(m15, lv, t_d1=0):
+    """آخر شمعة M15 مكتملة (iloc[-2]):
+    نزلت تحت S3 وسكّرت فوقها بالنص العلوي = Spring (شراء)
+    طلعت فوق R3 وسكّرت تحتها بالنص السفلي = Upthrust (بيع)"""
+    if m15 is None or len(m15) < 30 or not lv:
+        return None
+    a = float(atr(m15).iloc[-2])
+    if not a > 0:
+        return None
+    o, h, l, c = [float(m15[k].iloc[-2]) for k in ("Open", "High", "Low", "Close")]
+    rng = h - l
+    if rng <= 0 or rng > 3 * a:                   # شمعة مجنونة (خبر) = مو رفض نظيف
+        return None
+    pad = max(0.1 * a, 0.3)                       # لازم يكسر المستوى فعلاً، مو يلمسه بس
+    sig = None
+    if l < lv["S3"] - pad and c > lv["S3"] and (c - l) >= 0.5 * rng:
+        sl = min(l - 0.2 * a, c - 0.8 * a)        # حد أدنى لمسافة الوقف
+        risk = c - sl
+        sig = {"dir": 1, "lvl": "S3", "x": l, "entry": c, "sl": sl,
+               "tp1": max(lv["S1"], c + risk), "tp": max(lv["R1"], c + 2 * risk)}
+    elif h > lv["R3"] + pad and c < lv["R3"] and (h - c) >= 0.5 * rng:
+        sl = max(h + 0.2 * a, c + 0.8 * a)
+        risk = sl - c
+        sig = {"dir": -1, "lvl": "R3", "x": h, "entry": c, "sl": sl,
+               "tp1": min(lv["R1"], c - risk), "tp": min(lv["S1"], c - 2 * risk)}
+    if sig:
+        sig["bar"] = m15.index[-2]
+        sig["with"] = 1 if sig["dir"] == t_d1 else (0 if t_d1 == 0 else -1)
+    return sig
+
+
+def spring_text(sp, lv):
+    buy = sp["dir"] == 1
+    lvl = lv[sp["lvl"]]
+    head = (f"🟢 Spring على S3 ({lvl:.2f}) — رفض مؤكد\n"
+            f"شمعة 15 دقيقة نزلت لـ {sp['x']:.2f} وسكّرت فوق S3 على {sp['entry']:.2f}") if buy else (
+           f"🔴 Upthrust على R3 ({lvl:.2f}) — رفض مؤكد\n"
+           f"شمعة 15 دقيقة طلعت لـ {sp['x']:.2f} وسكّرت تحت R3 على {sp['entry']:.2f}")
+    risk = abs(sp["entry"] - sp["sl"])
+    tr = {1: "✅ مع الترند اليومي.",
+          0: "⚪ الترند اليومي محايد.",
+          -1: "⚠️ ضد الترند اليومي: لوت صغير أو لا تدخل."}[sp["with"]]
+    return (f"{head}\n\n"
+            f"📥 دخول {'شراء' if buy else 'بيع'}: {sp['entry']:.2f}\n"
+            f"🛑 وقف: {sp['sl']:.2f} (مخاطرة {risk:.2f}$)\n"
+            f"🎯 هدف 1: {sp['tp1']:.2f} | هدف 2: {sp['tp']:.2f}\n"
+            f"{tr}")
+
+
+def spring_check(m15, lv, t_d1=0):
+    if not spring["on"] or m15 is None or len(m15) < 30:
+        return
+    # الشمعة لازم تكون من نفس يوم المستويات (مو آخر شمعة من امبارح)
+    if session_day(m15.index[-2:-1])[0] != lv["day"]:
+        return
+    sp = spring_eval(m15, lv, t_d1)
+    if not sp or sp["bar"] == spring["bar"]:
+        return
+    if spring["trend_only"] and sp["with"] == -1:
+        return
+    key = "SPR" if sp["dir"] == 1 else "UPT"     # مرة وحدة لكل جهة باليوم
+    if key in cam["hit"]:
+        return
+    cam["hit"].add(key)
+    spring["bar"] = sp["bar"]
+    nb = news_block()
+    send(spring_text(sp, lv) + (f"\n📰 انتبه: خبر قوي قريب ({nb['title']})." if nb else "")
+         + "\n(إشارة Spring/Upthrust — القرار إلك)")
+
+
+def run_spring_bt(cid):
+    """اختبار Spring/Upthrust على كامارلا لآخر ~60 يوم M15، بعد السبريد، صفقة وحدة بنفس الوقت.
+    القاعدة: منخليها بس إذا ≥20 صفقة وربحانة بالنصّين، وإلا بتنطفي."""
+    try:
+        reply(cid, "⏳ اختبار Spring/Upthrust على كامارلا (آخر ~60 يوم، M15)...")
+        raw = get_raw("15m", "60d")
+        if raw.index.tz is None:
+            raw.index = raw.index.tz_localize("UTC")
+        d1 = get_raw("1d", "2y")
+        d1_dates = [x.date() for x in d1.index]
+        sdays = list(session_day(raw.index))
+        keys = sorted(set(sdays))
+        hlc = {}
+        for k, g in raw.groupby(pd.Series(sdays, index=raw.index)):
+            hlc[k] = (float(g["High"].max()), float(g["Low"].min()), float(g["Close"].iloc[-1]))
+        lvs, tds = {}, {}
+        for a_, b_ in zip(keys[1:], keys[2:]):    # منتجاهل أول يوم (ناقص)
+            lv = cam_levels(*hlc[a_], b_)
+            if lv:
+                lvs[b_] = lv
+                sub = d1[[x <= b_ for x in d1_dates]]
+                tds[b_] = trend(sub) if len(sub) >= 60 else 0
+        res = {"all": [], "with": [], "neu": [], "against": []}
+        done, busy = set(), -1
+        for i in range(60, len(raw) - 2):
+            k = sdays[i]
+            lv = lvs.get(k)
+            if not lv or i <= busy:
+                continue
+            w = raw.iloc[i - 60:i + 2]           # iloc[-2] = الشمعة i (مكتملة)
+            sp = spring_eval(w, lv, tds[k])
+            if not sp or (k, sp["dir"]) in done:
+                continue
+            done.add((k, sp["dir"]))
+            risk = abs(sp["entry"] - sp["sl"])
+            R, j = sim_r(raw, i + 1, sp["dir"], sp["entry"], sp["sl"], sp["tp1"], sp["tp"], 32)
+            busy = j
+            r = R - SPREAD / risk
+            res["all"].append(r)
+            res[{1: "with", 0: "neu", -1: "against"}[sp["with"]]].append(r)
+        ndays = max((raw.index[-1] - raw.index[0]).days, 1)
+
+        def ok(r):
+            h = len(r) // 2
+            return len(r) >= 20 and stats(r[:h])["avg"] > 0 and stats(r[h:])["avg"] > 0
+
+        L = [f"📊 Spring/Upthrust على كامارلا (بعد سبريد {SPREAD}$)",
+             f"بعد الهدف 1: {'📈 وقف متحرك' if trail['on'] else '⚪ وقف ثابت عند الدخول'}"]
+        for key, title in (("all", "الكل"), ("with", "✅ مع الترند"), ("neu", "⚪ ترند محايد"),
+                           ("against", "⚠️ ضد الترند")):
+            r = res[key]
+            h = len(r) // 2
+            L += ["", f"{'✅' if ok(r) else '❌'} {title}", f"{line(r)} | ~{len(r) / ndays * 7:.1f}/أسبوع"]
+            if h:
+                L.append(f"   نص1 {stats(r[:h])['avg']:+.2f}R | نص2 {stats(r[h:])['avg']:+.2f}R")
+        wt = res["with"] + res["neu"]
+        if ok(res["all"]):
+            spring.update(on=True, trend_only=False)
+            L += ["", "🟢 النتيجة: ناجحة ← Spring/Upthrust شغالة بكل الاتجاهات."]
+        elif ok(wt):
+            spring.update(on=True, trend_only=True)
+            L += ["", "🟡 النتيجة: ناجحة بس مع الترند ← بيوصلك بس اللي مع الترند (أو محايد).",
+                  "لتثبيتها بعد إعادة التشغيل: SPRING_TREND_ONLY=1 على Render."]
+        else:
+            spring["on"] = False
+            L += ["", "🔴 النتيجة: ما نجحت (أقل من 20 صفقة أو خسرانة بنص) ← انطفت حسب الاتفاق.",
+                  "لتثبيت الإطفاء بعد إعادة التشغيل: SPRING_ON=0 على Render."]
+        reply(cid, "\n".join(L))
+    except Exception as e:
+        reply(cid, f"❌ فشل الاختبار: {e}")
+    finally:
+        bt["running"] = False
 
 
 # ---------------- التحليل الكامل ----------------
@@ -2577,7 +2732,7 @@ def loop():
                 continue
             r = analyze()
             try:
-                cam_check(r["price"], snap.get("h1"), r.get("t_d1", 0))
+                cam_check(r["price"], snap.get("h1"), r.get("t_d1", 0), snap.get("m15"))
             except Exception as e:
                 print(f"[cam] error: {e}", flush=True)
             try:
@@ -2830,6 +2985,19 @@ def commands():
                         bt["running"] = True
                         threading.Thread(target=run_backtest, args=(cid, min(max(days, 30), 600)),
                                          daemon=True).start()
+                elif text.startswith("/springbt"):
+                    if bt["running"]:
+                        reply(cid, "اختبار شغال حالياً، انتظر النتيجة.")
+                    else:
+                        bt["running"] = True
+                        threading.Thread(target=run_spring_bt, args=(cid,), daemon=True).start()
+                elif text.startswith("/spr_on"):
+                    spring.update(on=True)
+                    reply(cid, "🟢 Spring/Upthrust مفعّل: إشارة لما شمعة 15 دقيقة تكسر S3/R3 وتسكّر راجعة"
+                               + (" (مع الترند بس)." if spring["trend_only"] else "."))
+                elif text.startswith("/spr_off"):
+                    spring["on"] = False
+                    reply(cid, "⏸️ Spring/Upthrust متوقف.")
                 elif text.startswith("/cam_on"):
                     cam["on"] = True
                     reply(cid, "📐 تنبيهات كامارلا مفعّلة: المستويات بتوصلك مع بداية كل يوم (منتصف الليل بتوقيت ألمانيا تقريباً)، "
@@ -2892,6 +3060,7 @@ def commands():
                                f"الشروط: {'أصلية + خفيفة 🟡' if loose['on'] else 'أصلية بس 🔒'}\n"
                                f"بعد الهدف 1: {'وقف متحرك 📈' if trail['on'] else 'وقف ثابت عند الدخول ⚪'}\n"
                                f"كامارلا: {'شغالة 📐' if cam['on'] else 'متوقفة'}\n"
+                               f"Spring/Upthrust: {('شغال 🌱' + (' (مع الترند بس)' if spring['trend_only'] else '')) if spring['on'] else 'متوقف'}\n"
                                f"فلتر الأخبار: {'شغال 📰' if news['on'] else 'متوقف'}"
                                f"{(' ⚠️ ' + news['err']) if news['err'] else ''}\n"
                                f"البيانات: {used['sym']}"
@@ -2899,7 +3068,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
