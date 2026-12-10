@@ -995,6 +995,211 @@ def run_spring_bt(cid):
         bt["running"] = False
 
 
+# ---------------- افتتاح نيويورك: تلاعب ← توسع ← انعكاس (Power of 3 / AMD) ----------------
+# 9:30 نيويورك = 15:30 ألمانيا. الفكرة: أول نص ساعة السعر بيضرب جهة (تلاعب/صيد ستوبات)،
+# بعدين بيرجع يسكّر فوق/تحت سعر الافتتاح ← دخول بعكس التلاعب (التوسع)،
+# والخروج إجباري 10:30 نيويورك (16:30 ألمانيا) قبل مرحلة الانعكاس.
+AMD_OPEN = (9, 30)
+AMD_MANIP_END = (10, 0)          # التلاعب لازم يصير بأول نص ساعة
+AMD_TRIG_END = (10, 15)          # آخر وقت لشمعة التأكيد
+AMD_EXIT = (10, 30)              # خروج بالوقت (نهاية التوسع)
+AMD_MANIP = float(os.getenv("AMD_MANIP", "0.5"))   # أقل عمق للتلاعب تحت/فوق الافتتاح (ATR M5)
+amd = {"on": os.getenv("AMD_ON", "1") == "1", "trend_only": os.getenv("AMD_TREND_ONLY", "0") == "1",
+       "day": None, "sig": None, "done": False}
+
+
+def _hm(t):
+    return t.hour * 60 + t.minute
+
+
+def amd_scan(m5, t_d1=0):
+    """m5: شموع 5 دقائق مكتملة لنفس يوم نيويورك (من قبل الافتتاح بشوي). بترجع أول إشارة أو None."""
+    if m5 is None or len(m5) < 20:
+        return None
+    ny = m5.index.tz_convert("America/New_York")
+    mins = [_hm(t) for t in ny]
+    o_min = AMD_OPEN[0] * 60 + AMD_OPEN[1]
+    try:
+        k0 = mins.index(o_min)
+    except ValueError:
+        return None                                # ما في شمعة 9:30 (فجوة بيانات)
+    if k0 < 15:
+        return None
+    a = float(atr(m5.iloc[:k0]).iloc[-1])
+    if not a > 0:
+        return None
+    O = float(m5["Open"].iloc[k0])
+    need = max(AMD_MANIP * a, 1.0)
+    lo, hi = O, O
+    lo_i = hi_i = None
+    me = AMD_MANIP_END[0] * 60 + AMD_MANIP_END[1]
+    te = AMD_TRIG_END[0] * 60 + AMD_TRIG_END[1]
+    for k in range(k0, len(m5)):
+        m = mins[k]
+        if m >= te:
+            break
+        h, l, c = (float(m5[x].iloc[k]) for x in ("High", "Low", "Close"))
+        if m < me:
+            if l < lo:
+                lo, lo_i = l, k
+            if h > hi:
+                hi, hi_i = h, k
+        sig = None
+        # تلاعب لتحت ثم إغلاق فوق الافتتاح = شراء
+        if lo_i is not None and k > lo_i and O - lo >= need and c > O:
+            sl = min(lo - 0.2 * a, c - 0.8 * a)
+            sig = {"dir": 1, "x": lo, "sl": sl}
+        elif hi_i is not None and k > hi_i and hi - O >= need and c < O:
+            sl = max(hi + 0.2 * a, c + 0.8 * a)
+            sig = {"dir": -1, "x": hi, "sl": sl}
+        if sig:
+            risk = abs(c - sig["sl"])
+            if risk > 4 * a:                       # تلاعب أكبر من اللازم = مو نمط نظيف
+                return None
+            d = sig["dir"]
+            sig.update(entry=c, open=O, i=k, bar=m5.index[k], tp1=c + d * risk, tp=c + d * 2 * risk,
+                       with_=1 if d == t_d1 else (0 if t_d1 == 0 else -1))
+            return sig
+    return None
+
+
+def amd_text(s):
+    buy = s["dir"] == 1
+    risk = abs(s["entry"] - s["sl"])
+    tr = {1: "✅ مع الترند اليومي.", 0: "⚪ الترند اليومي محايد.",
+          -1: "⚠️ ضد الترند اليومي: لوت صغير أو لا تدخل."}[s["with_"]]
+    return (f"🗽 افتتاح نيويورك — تلاعب ثم توسع\n"
+            f"الافتتاح {s['open']:.2f}، السعر {'نزل' if buy else 'طلع'} لـ {s['x']:.2f} (صيد ستوبات) "
+            f"ورجع سكّر {'فوق' if buy else 'تحت'} الافتتاح على {s['entry']:.2f}\n\n"
+            f"📥 دخول {'شراء' if buy else 'بيع'}: {s['entry']:.2f}\n"
+            f"🛑 وقف: {s['sl']:.2f} (مخاطرة {risk:.2f}$)\n"
+            f"🎯 هدف 1: {s['tp1']:.2f} | هدف 2: {s['tp']:.2f}\n"
+            f"⏰ سكّر الصفقة الساعة {to_local_hm(AMD_EXIT)} بتوقيت ألمانيا مهما صار (بعدها مرحلة الانعكاس)\n"
+            f"{tr}")
+
+
+def to_local_hm(hm):
+    ny = pd.Timestamp.now(tz="America/New_York").normalize() + pd.Timedelta(hours=hm[0], minutes=hm[1])
+    return ny.tz_convert("Europe/Berlin").strftime("%H:%M")
+
+
+def amd_check(t_d1=0):
+    """بتشتغل بس بين 9:30 و 10:35 نيويورك، فطلب M5 ما بيصير إلا بهالساعة (توفير طلبات Twelve Data)."""
+    if not amd["on"]:
+        return
+    now = pd.Timestamp.now(tz="America/New_York")
+    if now.weekday() >= 5:
+        return
+    day, m = now.date(), _hm(now)
+    if amd["day"] != day:
+        amd.update(day=day, sig=None, done=False)
+    o_min = AMD_OPEN[0] * 60 + AMD_OPEN[1]
+    x_min = AMD_EXIT[0] * 60 + AMD_EXIT[1]
+    if m < o_min + 5 or m > x_min + 10:
+        return
+    s = amd["sig"]
+    if s:
+        if not s.get("closed") and m >= x_min:
+            s["closed"] = True
+            p = spot_price() or float(snap["m15"]["Close"].iloc[-1])
+            rv = (p - s["entry"]) * s["dir"] / abs(s["entry"] - s["sl"])
+            send(f"⏰ {to_local_hm(AMD_EXIT)}: انتهت مرحلة التوسع لصفقة افتتاح نيويورك 🗽\n"
+                 f"السعر {p:.2f} ({rv:+.2f}R تقريباً). إذا لسا مفتوحة سكّرها هلأ.")
+        return
+    if amd["done"] or m >= AMD_TRIG_END[0] * 60 + AMD_TRIG_END[1] + 5:
+        return
+    raw = shift(get_raw("5m", "1d"))
+    if raw.index.tz is None:
+        raw.index = raw.index.tz_localize("UTC")
+    ny = raw.index.tz_convert("America/New_York")
+    w = raw[[t.date() == day for t in ny]]
+    w = w.iloc[:-1]                                # آخر شمعة لسا ما سكّرت
+    s = amd_scan(w, t_d1)
+    if not s:
+        return
+    amd["done"] = True                             # صفقة وحدة باليوم
+    if s["bar"] < pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=15):
+        return                                     # إشارة قديمة (بعد إعادة تشغيل) — لا تبعتها
+    if amd["trend_only"] and s["with_"] == -1:
+        return
+    nb = news_block()
+    amd["sig"] = s
+    send(amd_text(s) + (f"\n📰 انتبه: خبر قوي قريب ({nb['title']})." if nb else "")
+         + "\n(إشارة افتتاح نيويورك — القرار إلك)")
+
+
+def run_amd_bt(cid):
+    """اختبار نمط افتتاح نيويورك على آخر ~60 يوم M5، بعد السبريد.
+    القاعدة: منخليه بس إذا ≥20 صفقة وربحان بالنصّين، وإلا بينطفي."""
+    try:
+        reply(cid, "⏳ اختبار نمط افتتاح نيويورك (تلاعب ← توسع) على آخر ~60 يوم M5...")
+        raw = get_raw("5m", "60d")
+        if raw.index.tz is None:
+            raw.index = raw.index.tz_localize("UTC")
+        d1 = get_raw("1d", "2y")
+        d1_dates = [x.date() for x in d1.index]
+        ny = raw.index.tz_convert("America/New_York")
+        days = pd.Series(range(len(raw)), index=raw.index).groupby([t.date() for t in ny])
+        x_min = AMD_EXIT[0] * 60 + AMD_EXIT[1]
+        res = {"all": [], "with": [], "neu": [], "against": []}
+        wins_by = {1: [], -1: []}
+        for day, g in days:
+            idx = list(g.values)
+            if len(idx) < 30:
+                continue
+            sub = d1[[x < day for x in d1_dates]]
+            td = trend(sub) if len(sub) >= 60 else 0
+            s = amd_scan(raw.iloc[idx[0]:idx[-1] + 1], td)
+            if not s:
+                continue
+            i = idx[0] + s["i"]
+            ex = next((j for j in idx if j > i and _hm(ny[j]) >= x_min), None)
+            if ex is None or ex - (i + 1) < 1:
+                continue
+            risk = abs(s["entry"] - s["sl"])
+            R, _ = sim_r(raw, i + 1, s["dir"], s["entry"], s["sl"], s["tp1"], s["tp"], ex - (i + 1))
+            r = R - SPREAD / risk
+            res["all"].append(r)
+            res[{1: "with", 0: "neu", -1: "against"}[s["with_"]]].append(r)
+            wins_by[s["dir"]].append(r)
+        ndays = max((raw.index[-1] - raw.index[0]).days, 1)
+
+        def ok(r):
+            h = len(r) // 2
+            return len(r) >= 20 and stats(r[:h])["avg"] > 0 and stats(r[h:])["avg"] > 0
+
+        L = [f"📊 افتتاح نيويورك 🗽 تلاعب ← توسع (بعد سبريد {SPREAD}$)",
+             f"دخول بعد ما يرجع السعر يسكّر عكس التلاعب، خروج {to_local_hm(AMD_EXIT)} ألمانيا",
+             f"بعد الهدف 1: {'📈 وقف متحرك' if trail['on'] else '⚪ وقف ثابت عند الدخول'}"]
+        for key, title in (("all", "الكل"), ("with", "✅ مع الترند"), ("neu", "⚪ ترند محايد"),
+                           ("against", "⚠️ ضد الترند")):
+            r = res[key]
+            h = len(r) // 2
+            L += ["", f"{'✅' if ok(r) else '❌'} {title}", f"{line(r)} | ~{len(r) / ndays * 7:.1f}/أسبوع"]
+            if h:
+                L.append(f"   نص1 {stats(r[:h])['avg']:+.2f}R | نص2 {stats(r[h:])['avg']:+.2f}R")
+        for d_, t_ in ((1, "شراء"), (-1, "بيع")):
+            if wins_by[d_]:
+                L.append(f"{t_}: {line(wins_by[d_])}")
+        wt = res["with"] + res["neu"]
+        if ok(res["all"]):
+            amd.update(on=True, trend_only=False)
+            L += ["", "🟢 النتيجة: ناجح ← إشارات افتتاح نيويورك شغالة بكل الاتجاهات."]
+        elif ok(wt):
+            amd.update(on=True, trend_only=True)
+            L += ["", "🟡 النتيجة: ناجح بس مع الترند ← بيوصلك بس اللي مع الترند (أو محايد).",
+                  "لتثبيتها بعد إعادة التشغيل: AMD_TREND_ONLY=1 على Render."]
+        else:
+            amd["on"] = False
+            L += ["", "🔴 النتيجة: ما نجح (أقل من 20 صفقة أو خسران بنص) ← انطفى حسب الاتفاق.",
+                  "لتثبيت الإطفاء بعد إعادة التشغيل: AMD_ON=0 على Render."]
+        reply(cid, "\n".join(L))
+    except Exception as e:
+        reply(cid, f"❌ فشل الاختبار: {e}")
+    finally:
+        bt["running"] = False
+
+
 # ---------------- التحليل الكامل ----------------
 def evaluate(d1, h1, h4, m15, price, hour, mom=None,
              orb=("pre", "قبل الافتتاح أو لا بيانات"), today=None, ts=None):
@@ -2736,6 +2941,10 @@ def loop():
             except Exception as e:
                 print(f"[cam] error: {e}", flush=True)
             try:
+                amd_check(r.get("t_d1", 0))
+            except Exception as e:
+                print(f"[amd] error: {e}", flush=True)
+            try:
                 kz_alerts()
             except Exception as e:
                 print(f"[kz] error: {e}", flush=True)
@@ -2991,6 +3200,19 @@ def commands():
                     else:
                         bt["running"] = True
                         threading.Thread(target=run_spring_bt, args=(cid,), daemon=True).start()
+                elif text.startswith("/amdbt"):
+                    if bt["running"]:
+                        reply(cid, "اختبار شغال حالياً، انتظر النتيجة.")
+                    else:
+                        bt["running"] = True
+                        threading.Thread(target=run_amd_bt, args=(cid,), daemon=True).start()
+                elif text.startswith("/amd_on"):
+                    amd.update(on=True)
+                    reply(cid, "🗽 إشارات افتتاح نيويورك مفعّلة: تلاعب بأول نص ساعة ثم رجوع عكس الافتتاح ← دخول، خروج "
+                               + to_local_hm(AMD_EXIT) + " ألمانيا" + (" (مع الترند بس)." if amd["trend_only"] else "."))
+                elif text.startswith("/amd_off"):
+                    amd["on"] = False
+                    reply(cid, "⏸️ إشارات افتتاح نيويورك متوقفة.")
                 elif text.startswith("/spr_on"):
                     spring.update(on=True)
                     reply(cid, "🟢 Spring/Upthrust مفعّل: إشارة لما شمعة 15 دقيقة تكسر S3/R3 وتسكّر راجعة"
@@ -3061,6 +3283,7 @@ def commands():
                                f"بعد الهدف 1: {'وقف متحرك 📈' if trail['on'] else 'وقف ثابت عند الدخول ⚪'}\n"
                                f"كامارلا: {'شغالة 📐' if cam['on'] else 'متوقفة'}\n"
                                f"Spring/Upthrust: {('شغال 🌱' + (' (مع الترند بس)' if spring['trend_only'] else '')) if spring['on'] else 'متوقف'}\n"
+                               f"افتتاح نيويورك: {('شغال 🗽' + (' (مع الترند بس)' if amd['trend_only'] else '')) if amd['on'] else 'متوقف'}\n"
                                f"فلتر الأخبار: {'شغال 📰' if news['on'] else 'متوقف'}"
                                f"{(' ⚠️ ' + news['err']) if news['err'] else ''}\n"
                                f"البيانات: {used['sym']}"
@@ -3068,7 +3291,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
