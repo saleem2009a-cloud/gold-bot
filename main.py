@@ -1259,6 +1259,237 @@ def run_amd_bt(cid):
         bt["running"] = False
 
 
+# ---------------- ORB: نطاق أول نص ساعة لافتتاح لندن ونيويورك ----------------
+# النطاق = أول شمعتين M15 بعد الافتتاح (لندن 08:00 لندن، نيويورك 9:30 نيويورك).
+# نوعين إشارات، كل نوع مرة وحدة بكل جلسة:
+#   brk  = اختراق: شمعة 15 دقيقة بتسكّر برا النطاق (افتراضياً مع الترند اليومي بس)
+#   fail = اختراق فاشل: السعر بيكسر جهة وبيرجع يسكّر جوا النطاق ← دخول بعكس الكسر
+ORB_SESS = {"lon": ("لندن", "Europe/London", (8, 0)), "ny": ("نيويورك", "America/New_York", (9, 30))}
+ORB_WIN = 3 * 60                  # الإشارة لازم تطلع خلال 3 ساعات من الافتتاح
+ORB_MAXBARS = 16                  # أقصى مدة للصفقة: 4 ساعات
+ORB_RMIN = float(os.getenv("ORB_RMIN", "0.5"))   # أقل عرض للنطاق (ATR M15)
+ORB_RMAX = float(os.getenv("ORB_RMAX", "3.0"))   # أعرض من هيك = ستوب كبير، منتجاهل
+orb = {"brk": os.getenv("ORB_BRK", "1") == "1", "fail": os.getenv("ORB_FAIL", "1") == "1",
+       "brk_trend": os.getenv("ORB_BRK_TREND", "1") == "1",       # الاختراق مع الترند بس (افتراضي)
+       "fail_trend": os.getenv("ORB_FAIL_TREND", "0") == "1",
+       "sent": set()}
+
+
+def _utc_idx(df):
+    return df.index.tz_convert("UTC") if df.index.tz is not None else df.index.tz_localize("UTC")
+
+
+def orb_open(sess, day):
+    """وقت افتتاح الجلسة (UTC) لتاريخ معيّن بتوقيت المدينة"""
+    _, tz, (h, m) = ORB_SESS[sess]
+    return (pd.Timestamp(day).tz_localize(tz) + pd.Timedelta(hours=h, minutes=m)).tz_convert("UTC")
+
+
+def orb_scan(m15, op, t_d1=0, upto=None):
+    """m15: شموع مكتملة (مع تاريخ قبل الافتتاح لحساب ATR). op: وقت الافتتاح UTC.
+    بترجع dict: {"brk": إشارة أو None, "fail": إشارة أو None, "rng": (lo, hi)} أو None."""
+    idx = _utc_idx(m15)
+    k0 = int(idx.searchsorted(op))
+    if k0 < 20 or k0 + 2 >= len(m15) or idx[k0] != op or idx[k0 + 1] != op + pd.Timedelta(minutes=15):
+        return None                                # فجوة بيانات حول الافتتاح
+    a = float(atr(m15.iloc[:k0]).iloc[-1])
+    if not a > 0:
+        return None
+    hi = float(m15["High"].iloc[k0:k0 + 2].max())
+    lo = float(m15["Low"].iloc[k0:k0 + 2].min())
+    w = hi - lo
+    out = {"brk": None, "fail": None, "rng": (lo, hi), "a": a}
+    if not (ORB_RMIN * a <= w <= ORB_RMAX * a):
+        out["bad"] = True
+        return out
+    mid = (hi + lo) / 2
+    pad = max(0.1 * a, 0.3)
+    end = op + pd.Timedelta(minutes=ORB_WIN)
+    last = len(m15) if upto is None else min(upto + 1, len(m15))
+    up_x = dn_x = None                             # أبعد نقطة كسر فوق/تحت
+    for k in range(k0 + 2, last):
+        if idx[k] >= end:
+            break
+        o, h, l, c = (float(m15[x].iloc[k]) for x in ("Open", "High", "Low", "Close"))
+        if h - l > 3 * a:                          # شمعة خبر مجنونة
+            continue
+        # --- اختراق ---
+        if out["brk"] is None:
+            d = 1 if c > hi + pad and c > o else (-1 if c < lo - pad and c < o else 0)
+            if d:
+                sl = min(mid, c - 0.8 * a) if d == 1 else max(mid, c + 0.8 * a)
+                risk = abs(c - sl)
+                if risk <= 2.5 * a:
+                    out["brk"] = {"type": "brk", "dir": d, "entry": c, "sl": sl,
+                                  "tp1": c + d * risk, "tp": c + d * 2 * risk, "i": k, "bar": m15.index[k]}
+        # --- اختراق فاشل ---
+        if h > hi + pad:
+            up_x = max(up_x or h, h)
+        if l < lo - pad:
+            dn_x = min(dn_x or l, l)
+        if out["fail"] is None:
+            sig = None
+            if up_x is not None and c < hi and c < o:        # كسر فوق ورجع سكّر جوا = بيع
+                sl = max(up_x + 0.2 * a, c + 0.8 * a)
+                sig = {"dir": -1, "x": up_x, "sl": sl}
+            elif dn_x is not None and c > lo and c > o:      # كسر تحت ورجع سكّر جوا = شراء
+                sl = min(dn_x - 0.2 * a, c - 0.8 * a)
+                sig = {"dir": 1, "x": dn_x, "sl": sl}
+            if sig:
+                risk = abs(c - sig["sl"])
+                if risk <= 2.5 * a:
+                    d = sig["dir"]
+                    sig.update(type="fail", entry=c, tp1=c + d * risk, tp=c + d * 2 * risk,
+                               i=k, bar=m15.index[k])
+                    out["fail"] = sig
+                else:
+                    up_x = dn_x = None             # كسر أكبر من اللازم، منبلش من جديد
+        if out["brk"] and out["fail"]:
+            break
+    for s in (out["brk"], out["fail"]):
+        if s:
+            s["with_"] = 1 if s["dir"] == t_d1 else (0 if t_d1 == 0 else -1)
+            s["lo"], s["hi"] = lo, hi
+    return out
+
+
+def orb_text(s, sess):
+    buy = s["dir"] == 1
+    risk = abs(s["entry"] - s["sl"])
+    name = ORB_SESS[sess][0]
+    if s["type"] == "brk":
+        head = (f"🏁 ORB {name} — اختراق {'صاعد ↑' if buy else 'هابط ↓'}\n"
+                f"نطاق أول نص ساعة: {s['lo']:.2f} - {s['hi']:.2f}\n"
+                f"شمعة 15 دقيقة سكّرت {'فوقه' if buy else 'تحته'} على {s['entry']:.2f}")
+    else:
+        head = (f"🔁 ORB {name} — اختراق فاشل\n"
+                f"نطاق أول نص ساعة: {s['lo']:.2f} - {s['hi']:.2f}\n"
+                f"السعر كسر {'تحت لـ' if buy else 'فوق لـ'} {s['x']:.2f} ورجع سكّر جوا النطاق على {s['entry']:.2f}")
+    tr = {1: "✅ مع الترند اليومي.", 0: "⚪ الترند اليومي محايد.",
+          -1: "⚠️ ضد الترند اليومي: لوت صغير أو لا تدخل."}[s["with_"]]
+    return (f"{head}\n\n"
+            f"📥 دخول {'شراء' if buy else 'بيع'}: {s['entry']:.2f}\n"
+            f"🛑 وقف: {s['sl']:.2f} (مخاطرة {risk:.2f}$)\n"
+            f"🎯 هدف 1: {s['tp1']:.2f} | هدف 2: {s['tp']:.2f}\n"
+            f"⏰ إذا ما ضرب شي خلال 4 ساعات سكّرها.\n"
+            f"{tr}")
+
+
+def orb_check(m15, t_d1=0):
+    if not (orb["brk"] or orb["fail"]) or m15 is None or len(m15) < 60:
+        return
+    now = pd.Timestamp.now(tz="UTC")
+    w = m15.iloc[:-1]                              # آخر شمعة لسا ما سكّرت
+    for sess, (_, tz, _) in ORB_SESS.items():
+        day = now.tz_convert(tz).date()
+        op = orb_open(sess, day)
+        if not (op + pd.Timedelta(minutes=30) <= now <= op + pd.Timedelta(minutes=ORB_WIN + 20)):
+            continue
+        res = orb_scan(w, op, t_d1)
+        if not res:
+            continue
+        for typ in ("brk", "fail"):
+            s = res.get(typ)
+            key = (str(day), sess, typ)
+            if not s or not orb[typ] or key in orb["sent"]:
+                continue
+            orb["sent"].add(key)                   # مرة وحدة لكل نوع بكل جلسة
+            tb = pd.Timestamp(s["bar"])
+            tb = tb.tz_convert("UTC") if tb.tzinfo else tb.tz_localize("UTC")
+            if tb < now - pd.Timedelta(minutes=35):
+                continue                           # إشارة قديمة (بعد إعادة تشغيل)
+            if orb[typ + "_trend"] and s["with_"] != 1:
+                continue
+            nb = news_block()
+            send(orb_text(s, sess) + (f"\n📰 انتبه: خبر قوي قريب ({nb['title']})." if nb else "")
+                 + "\n(إشارة ORB — القرار إلك)")
+    if len(orb["sent"]) > 40:
+        orb["sent"] = set(sorted(orb["sent"])[-12:])
+
+
+def run_orb_bt(cid):
+    """اختبار ORB (اختراق + اختراق فاشل) لجلستي لندن ونيويورك على آخر ~60 يوم M15، بعد السبريد.
+    القاعدة: كل نوع منخليه بس إذا ≥20 صفقة وربحان بالنصّين، وإلا بينطفي."""
+    try:
+        reply(cid, "⏳ اختبار ORB لندن + نيويورك (اختراق واختراق فاشل) على آخر ~60 يوم M15...")
+        raw = get_raw("15m", "60d")
+        if raw.index.tz is None:
+            raw.index = raw.index.tz_localize("UTC")
+        d1 = get_raw("1d", "2y")
+        d1_dates = [x.date() for x in d1.index]
+        idx = raw.index.tz_convert("UTC")
+        days = sorted({t.date() for t in idx})
+        cats = ("all", "with", "neu", "against")
+        res = {t: {c: [] for c in cats} for t in ("brk", "fail")}
+        by_sess = {(t, s): [] for t in ("brk", "fail") for s in ORB_SESS}
+        busy = {"brk": -1, "fail": -1}
+        for day in days:
+            if day.weekday() >= 5:
+                continue
+            sub = d1[[x < day for x in d1_dates]]
+            td = trend(sub) if len(sub) >= 60 else 0
+            for sess in ORB_SESS:
+                op = orb_open(sess, day)
+                k0 = int(idx.searchsorted(op))
+                if k0 < 60 or k0 >= len(raw) - 20:
+                    continue
+                w = raw.iloc[k0 - 60:min(k0 + ORB_WIN // 15 + 2, len(raw))]
+                out = orb_scan(w, op, td)
+                if not out:
+                    continue
+                for typ in ("brk", "fail"):
+                    s = out.get(typ)
+                    if not s:
+                        continue
+                    i = k0 - 60 + s["i"]
+                    if i <= busy[typ] or i + 2 >= len(raw):
+                        continue
+                    risk = abs(s["entry"] - s["sl"])
+                    R, j = sim_r(raw, i + 1, s["dir"], s["entry"], s["sl"], s["tp1"], s["tp"], ORB_MAXBARS)
+                    busy[typ] = j
+                    r = R - SPREAD / risk
+                    res[typ]["all"].append(r)
+                    res[typ][{1: "with", 0: "neu", -1: "against"}[s["with_"]]].append(r)
+                    by_sess[(typ, sess)].append(r)
+        ndays = max((raw.index[-1] - raw.index[0]).days, 1)
+
+        def ok(r):
+            h = len(r) // 2
+            return len(r) >= 20 and stats(r[:h])["avg"] > 0 and stats(r[h:])["avg"] > 0
+
+        L = [f"📊 ORB لندن + نيويورك (بعد سبريد {SPREAD}$، أقصى مدة 4 ساعات)",
+             f"بعد الهدف 1: {'📈 وقف متحرك' if trail['on'] else '⚪ وقف ثابت عند الدخول'}"]
+        for typ, title, env_ in (("brk", "🏁 الاختراق", "BRK"), ("fail", "🔁 الاختراق الفاشل", "FAIL")):
+            L += ["", f"━━ {title} ━━"]
+            for key, t_ in (("all", "الكل"), ("with", "✅ مع الترند"), ("neu", "⚪ ترند محايد"),
+                            ("against", "⚠️ ضد الترند")):
+                r = res[typ][key]
+                h = len(r) // 2
+                L.append(f"{'✅' if ok(r) else '❌'} {t_}: {line(r)} | ~{len(r) / ndays * 7:.1f}/أسبوع")
+                if h:
+                    L.append(f"   نص1 {stats(r[:h])['avg']:+.2f}R | نص2 {stats(r[h:])['avg']:+.2f}R")
+            for sess, (nm_, _, _) in ORB_SESS.items():
+                if by_sess[(typ, sess)]:
+                    L.append(f"   {nm_}: {line(by_sess[(typ, sess)])}")
+            wt = res[typ]["with"] if typ == "brk" else res[typ]["with"] + res[typ]["neu"]
+            if ok(res[typ]["all"]):
+                orb.update({typ: True, typ + "_trend": False})
+                L.append(f"🟢 ناجح ← {title} شغال بكل الاتجاهات.")
+            elif ok(wt):
+                orb.update({typ: True, typ + "_trend": True})
+                L.append(f"🟡 ناجح بس مع الترند ← بيوصلك بس اللي مع الترند. "
+                         f"لتثبيتها: ORB_{env_}_TREND=1 على Render.")
+            else:
+                orb[typ] = False
+                L.append(f"🔴 ما نجح (أقل من 20 صفقة أو خسران بنص) ← انطفى حسب الاتفاق. "
+                         f"لتثبيت الإطفاء: ORB_{env_}=0 على Render.")
+        reply(cid, "\n".join(L))
+    except Exception as e:
+        reply(cid, f"❌ فشل الاختبار: {e}")
+    finally:
+        bt["running"] = False
+
+
 # ---------------- التحليل الكامل ----------------
 def evaluate(d1, h1, h4, m15, price, hour, mom=None,
              orb=("pre", "قبل الافتتاح أو لا بيانات"), today=None, ts=None):
@@ -3031,6 +3262,10 @@ def loop():
             except Exception as e:
                 print(f"[amd] error: {e}", flush=True)
             try:
+                orb_check(snap.get("m15"), r.get("t_d1", 0))
+            except Exception as e:
+                print(f"[orb] error: {e}", flush=True)
+            try:
                 kz_alerts()
             except Exception as e:
                 print(f"[kz] error: {e}", flush=True)
@@ -3307,6 +3542,20 @@ def commands():
                     else:
                         bt["running"] = True
                         threading.Thread(target=run_amd_bt, args=(cid,), daemon=True).start()
+                elif text.startswith("/orbbt"):
+                    if bt["running"]:
+                        reply(cid, "اختبار شغال حالياً، انتظر النتيجة.")
+                    else:
+                        bt["running"] = True
+                        threading.Thread(target=run_orb_bt, args=(cid,), daemon=True).start()
+                elif text.startswith("/orb_on"):
+                    orb.update(brk=True, fail=True)
+                    reply(cid, "🏁 إشارات ORB مفعّلة (لندن + نيويورك): اختراق نطاق أول نص ساعة"
+                               + (" مع الترند بس" if orb["brk_trend"] else "")
+                               + " + اختراق فاشل" + (" مع الترند بس." if orb["fail_trend"] else "."))
+                elif text.startswith("/orb_off"):
+                    orb.update(brk=False, fail=False)
+                    reply(cid, "⏸️ إشارات ORB متوقفة.")
                 elif text.startswith("/amd_on"):
                     amd.update(on=True)
                     reply(cid, "🗽 إشارات افتتاح نيويورك مفعّلة: تلاعب بأول نص ساعة ثم رجوع عكس الافتتاح ← دخول، خروج "
@@ -3386,6 +3635,8 @@ def commands():
                                f"كامارلا: {'شغالة 📐' if cam['on'] else 'متوقفة'}\n"
                                f"Spring/Upthrust: {('شغال 🌱' + (' (مع الترند بس)' if spring['trend_only'] else '')) if spring['on'] else 'متوقف'}\n"
                                f"افتتاح نيويورك: {('شغال 🗽' + (' (مع الترند بس)' if amd['trend_only'] else '')) if amd['on'] else 'متوقف'}\n"
+                               f"ORB: اختراق {('شغال 🏁' + (' (مع الترند)' if orb['brk_trend'] else '')) if orb['brk'] else 'متوقف'}"
+                               f" | فاشل {('شغال 🔁' + (' (مع الترند)' if orb['fail_trend'] else '')) if orb['fail'] else 'متوقف'}\n"
                                f"فلتر الأخبار: {'شغال 📰' if news['on'] else 'متوقف'}"
                                f"{(' ⚠️ ' + news['err']) if news['err'] else ''}\n"
                                f"البيانات: {used['sym']}"
@@ -3393,7 +3644,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
