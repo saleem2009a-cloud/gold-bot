@@ -2717,7 +2717,8 @@ def news_text():
 
 # ---------------- تليجرام ----------------
 # ناس إضافيين بتوصلهن التوصيات (أرقام chat id مفصولة بفاصلة) — EXTRA_CHATS على Render
-EXTRA = [x.strip() for x in os.getenv("EXTRA_CHATS", "").split(",") if x.strip()]
+EXTRA_BASE = ["1829888080"]                      # حكيم
+EXTRA = list(dict.fromkeys(EXTRA_BASE + [x.strip() for x in os.getenv("EXTRA_CHATS", "").split(",") if x.strip()]))
 # الأوامر المسموحة للإضافيين (قراءة بس، ما بيقدروا يغيروا إعدادات البوت)
 VIEW_CMDS = ("/start", "/id", "/price", "/tawsiya", "/levels", "/cam", "/time", "/bos", "/ict",
              "/news", "/stats", "/week", "/status")
