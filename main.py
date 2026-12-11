@@ -913,7 +913,8 @@ def cam_check(price, h1, t_d1=0, m15=None):
 
 # ---------------- Spring / Upthrust (فكرة وايكوف) على R3/S3 كامارلا ----------------
 # بدل "السعر وصل S3، راقب شمعة رفض": البوت بيستنى الرفض بنفسه على شمعة 15 دقيقة مكتملة.
-spring = {"on": os.getenv("SPRING_ON", "1") == "1",
+spring = {"on": os.getenv("SPRING_ON", "0") == "1",   # مطفي: /springbt 11-12-2026 خسران (52 صفقة، -0.18R، نص2 -0.42R)
+         
           "trend_only": os.getenv("SPRING_TREND_ONLY", "0") == "1", "bar": None}
 
 
