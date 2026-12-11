@@ -624,6 +624,65 @@ def sweep(df, d, look=20, bars=2):
     return False, None
 
 
+# ---------------- جودة كسر الهيكل (BOS قوي/ضعيف) ----------------
+# الفكرة: الكسر القوي = قبل ما يعمل السعر قمة جديدة، القاع اللي طلع منه سحب سيولة (كسر قاع سابق ورجع)،
+# فبيصير القاع "محمي" ومنطقي نشتري منه. الكسر الضعيف = قمة جديدة بدون سحب سيولة، فالقاع "غير محمي"
+# وتحته ستوبات لسا ما انضربت، فاحتمال السعر يرجع ياخدها. (والعكس للبيع.)
+bosf = {"on": os.getenv("BOSF_ON", "0") == "1"}   # فلتر الكسر الضعيف — مطفي لحد ما يثبته /backtest
+
+
+def bos_quality(df, d, w=3, look=150, sweep_look=30, max_age=48):
+    """على الشموع المسكّرة بس. بترجع None أو
+    {"state": "strong"/"weak", "low": القاع (أو القمة للبيع) اللي طلع منه الكسر, "bos": المستوى المكسور, "age": عمر الكسر بالشموع}"""
+    m = len(df) - 1                                  # آخر شمعة لسا ما سكّرت
+    if m < 3 * w + 10:
+        return None
+    if d == 1:
+        H, L, C = (df["High"].to_numpy()[:m], df["Low"].to_numpy()[:m], df["Close"].to_numpy()[:m])
+    else:                                            # البيع = نفس المنطق على الشارت مقلوب
+        H, L, C = (-df["Low"].to_numpy()[:m], -df["High"].to_numpy()[:m], -df["Close"].to_numpy()[:m])
+    s0 = max(w, m - look)
+    hs = [i for i in range(s0, m - w) if H[i] == H[i - w:i + w + 1].max()]
+    ls = [i for i in range(s0, m - w) if L[i] == L[i - w:i + w + 1].min()]
+    best = None                                      # (رقم شمعة الكسر، رقم القمة المكسورة)
+    for s in reversed(hs):
+        if best is not None and s < best[1] - look:
+            break
+        above = (C[s + 1:] > H[s]).nonzero()[0]
+        if len(above):
+            j = s + 1 + int(above[0])
+            if best is None or j > best[0]:
+                best = (j, s)
+    if best is None:
+        return None
+    j, s = best
+    if m - 1 - j > max_age:
+        return None
+    k = s + int(L[s:j + 1].argmin())                 # القاع اللي طلع منه الكسر
+    if k + 1 < m and L[k + 1:].min() < L[k]:         # القاع انكسر بعدين = الهيكل تغيّر
+        return None
+    swept = False
+    for p in ls:
+        if p >= k or p < k - sweep_look:
+            continue
+        if L[k] < L[p] and (p + 1 >= k or L[p + 1:k].min() >= L[p]):
+            if C[k] > L[p] or (k + 1 < m and C[k + 1] > L[p]):
+                swept = True
+                break
+    sg = 1 if d == 1 else -1
+    return {"state": "strong" if swept else "weak", "low": sg * float(L[k]),
+            "bos": sg * float(H[s]), "age": m - 1 - j}
+
+
+def bos_text(bq, d):
+    if not bq:
+        return "🧱 الهيكل: ما في كسر هيكل حديث باتجاه الصفقة"
+    lo = "القاع" if d == 1 else "القمة"
+    if bq["state"] == "strong":
+        return f"🧱 الهيكل: كسر قوي ✅ (بعد سحب سيولة) — {lo} {bq['low']:.2f} محمي"
+    return f"🧱 الهيكل: كسر ضعيف ⚠️ (بدون سحب سيولة) — {lo} {bq['low']:.2f} غير محمي"
+
+
 def fvg(df, d, price, a, look=40):
     """فجوة القيمة العادلة (3 شموع) غير ممتلئة والسعر داخلها أو قربها"""
     n, H, L = len(df), df["High"], df["Low"]
@@ -1281,6 +1340,11 @@ def evaluate(d1, h1, h4, m15, price, hour, mom=None,
         score += 10
         notes.append(f"{'كسر قاع وهمي' if d == 1 else 'كسر قمة وهمي'} (+10)")
 
+    bq = bos_quality(h1, d)
+    if bq:
+        notes.append(("كسر هيكل قوي بعد سحب سيولة (قاع محمي)" if d == 1 else "كسر هيكل قوي بعد سحب سيولة (قمة محمية)")
+                     if bq["state"] == "strong" else
+                     ("كسر هيكل ضعيف بدون سحب سيولة (قاع غير محمي)" if d == 1 else "كسر هيكل ضعيف بدون سحب سيولة (قمة غير محمية)"))
     fv = (fvg(m15, d, price, am) if m15 is not None else None) or fvg(h1, d, price, a)
     if fv:
         score += 5
@@ -1367,13 +1431,15 @@ def evaluate(d1, h1, h4, m15, price, hour, mom=None,
           "منطقة 50% يومي": dc["zone"], "قرب مستوى يومي": bool(dc["near"]),
           "عكس مستوى يومي": dc["block"], "زخم معاكس": mblock,
           "دورة H4": c4["support"] == d, "دورة H1": c1["support"] == d,
-          "كيل زون": st["kind"] == "kz", "وقت ميت": st["kind"] == "dead"}
+          "كيل زون": st["kind"] == "kz", "وقت ميت": st["kind"] == "dead",
+          "BOS محمي": bool(bq and bq["state"] == "strong"), "BOS ضعيف": bool(bq and bq["state"] == "weak")}
     # القاعدة القوية (ثبتت بـ /validate على سنة ما استُخدمت بالاختيار): 2 أو أكثر من 3 عناصر
     core = ("D1 يوافق", "ابتلاع H1/H4", "سعر ممتد")
     got = [k for k in core if fl[k]]
     elite_raw = bool(len(got) >= 2 and not dc["block"] and not mblock)
     tblock = bool(timef["on"] and st["kind"] == "dead")     # فلتر الوقت الميت (اختياري /timef_on)
-    elite = elite_raw and not tblock
+    bblock = bool(bosf["on"] and bq and bq["state"] == "weak")   # فلتر الكسر الضعيف (اختياري /bosf_on)
+    elite = elite_raw and not tblock and not bblock
     trig = []
     if em == d:
         trig.append("ابتلاع M15")
@@ -1396,7 +1462,7 @@ def evaluate(d1, h1, h4, m15, price, hour, mom=None,
     # الجديدة: كمان لازم سوق فيه اتجاه (ADX≥20) + متوسطات H1 مرتبة معنا + تجمّع 3 عناصر على الأقل
     # (يعني إشارتين عند منطقة، أو إشارة عند منطقتين) بدل عنصر واحد من كل نوع.
     fast_old = bool(not elite and fl["D1 يوافق"] and trig and zone and not dc["block"] and not mblock)
-    fast = bool(fast_old and ax >= 20 and ema_ok and len(trig) + len(zone) >= 3 and not tblock)
+    fast = bool(fast_old and ax >= 20 and ema_ok and len(trig) + len(zone) >= 3 and not tblock and not bblock)
     r.update(dir=d, score=final, notes=notes, missing=missing, met=4 - len(missing), flags=fl,
              elite=elite, elite_raw=elite_raw, tcyc=tcyc, fast=fast, fast_old=fast_old, fast_txt=f"{' + '.join(trig)} عند {' / '.join(zone)}" if fast else "",
              elite_txt=" + ".join(got),
@@ -1404,8 +1470,9 @@ def evaluate(d1, h1, h4, m15, price, hour, mom=None,
                    if len(got) < 2 else []) +
                   (["السعر لاصق بمستوى امبارح المعاكس"] if dc["block"] else []) +
                   ([f"وقت ميت ({st['name']}) وفلتر الوقت شغال"] if tblock and elite_raw else []) +
+                  (["كسر الهيكل ضعيف (بدون سحب سيولة) وفلتر الهيكل شغال"] if bblock and elite_raw else []) +
                   (["زخم قوي عكس الصفقة، ناطرين تأكيد انعكاس"] if mblock else []),
-             levels=lv, dconf=dc,
+             levels=lv, dconf=dc, bos=bq,
              sweep=sw, fvg=fv, ob=ob, candle=candle_txt,
              entry=price, sl=price - d * sl_dist, sl0=price - d * sl_dist,
              tp=price + d * 2 * sl_dist, tp1=price + d * sl_dist, rr=2.0)
@@ -1568,7 +1635,7 @@ def run_optimize(cid, days):
                     dlt = sum(a) / len(a) - sum(b) / len(b)
                     row.append(f"{dlt:+.2f}")
                     ok = ok and dlt > 0
-            neg = name in ("سعر ممتد", "عكس مستوى يومي", "زخم معاكس", "وقت ميت")
+            neg = name in ("سعر ممتد", "عكس مستوى يومي", "زخم معاكس", "وقت ميت", "BOS ضعيف")
             tag = "✅" if ok else ("⚠️" if neg else "▫️")
             if ok and not neg:
                 good.append(name)
@@ -1818,7 +1885,8 @@ def run_backtest(cid, days):
                 last_i[d] = i
                 cands.append((r["score"], simulate(raw, i, d, r["entry"], r["sl"], r["tp1"], r["tp"]),
                               simulate(raw, i, d, r["entry"], r["sl"], r["tp1"], r["tp"], tr=True)))
-                tinfo.append((r["sess"]["kind"], r["tcyc"], r["flags"]["دورة زمنية"]))
+                tinfo.append((r["sess"]["kind"], r["tcyc"], r["flags"]["دورة زمنية"],
+                              (r.get("bos") or {}).get("state")))
             except Exception:
                 errs += 1
         L = [f"📊 اختبار تاريخي: آخر {days} يوم على H1 (سبوت)",
@@ -1869,6 +1937,22 @@ def run_backtest(cid, days):
               "", tl(f"🧪 لو فلتر الوقت الميت شغال (/timef_on){' ← مفعّل' if timef['on'] else ''}",
                      [x for x, t in zip(R_, tinfo) if t[0] != "dead"]),
               "القرار: إذا \"الوقت الميت\" متوسطه سالب و\"فلتر الوقت\" أعلى من الكل بفرق واضح وعدد ≥30، شغّل /timef_on."]
+        h = len(R_) // 2
+        Rf = [x for x, t in zip(R_, tinfo) if t[3] != "weak"]
+        hf1 = [x for x, t in zip(R_[:h], tinfo[:h]) if t[3] != "weak"]
+        hf2 = [x for x, t in zip(R_[h:], tinfo[h:]) if t[3] != "weak"]
+        L += ["", "🧱 جودة كسر الهيكل (على التوصيات القوية، بدون فلتر):",
+              tl("✅ كسر قوي (بعد سحب سيولة، قاع/قمة محمية)", [x for x, t in zip(R_, tinfo) if t[3] == "strong"]),
+              tl("⚠️ كسر ضعيف (بدون سحب سيولة)", [x for x, t in zip(R_, tinfo) if t[3] == "weak"]),
+              tl("▫️ ما في كسر هيكل حديث", [x for x, t in zip(R_, tinfo) if t[3] is None]),
+              tl(f"🧪 لو فلتر الكسر الضعيف شغال (/bosf_on){' ← مفعّل' if bosf['on'] else ''}", Rf),
+              tl("   النص الأول: الكل", R_[:h]), tl("   النص الأول: مع الفلتر", hf1),
+              tl("   النص التاني: الكل", R_[h:]), tl("   النص التاني: مع الفلتر", hf2)]
+        ok = (len(Rf) >= 20 and hf1 and hf2 and sum(hf1) > 0 and sum(hf2) > 0
+              and sum(hf1) / len(hf1) > sum(R_[:h]) / max(1, h)
+              and sum(hf2) / len(hf2) > sum(R_[h:]) / max(1, len(R_) - h))
+        L.append("القرار: " + ("✅ الفلتر حسّن النصين وربحان بالاتنين (≥20 صفقة) → شغّل /bosf_on"
+                              if ok else "❌ الفلتر ما ثبت بالنصين → خليه مطفي (/bosf_off)، والمعلومة بتضل تظهر بالرسالة بس"))
         L += ["", "⚡ التوصيات السريعة (بدون ابتلاع M15 لأنه ما في بيانات M15 تاريخية):"]
         for key, lbl in (("old", "الشروط القديمة"), ("new", "الشروط الجديدة (المفعّلة)")):
             if fq[key]:
@@ -1909,6 +1993,8 @@ def fmt(r, header="تحليل الذهب", full=False):
         L += [f"{'🟢' if r['sweep'] else '⚪'} {sw_name if r['sweep'] else 'لا كسر وهمي'}"
               f" | OB: {'نعم' if r['ob'] else 'لا'} | FVG: {r['fvg'] or 'لا'}",
               f"🕯️ {r['candle']}", f"🏦 ORB لندن: {r['orb']}"]
+        if not r.get("range"):
+            L.append(bos_text(r.get("bos"), r["dir"]))
         lv = r.get("levels")
         if lv:
             L.append(f"📊 امبارح: قمة {lv['high']:.2f} | 50% {lv['mid']:.2f} | قاع {lv['low']:.2f}")
@@ -3139,6 +3225,21 @@ def commands():
                 elif text.startswith("/brt_off"):
                     brt_mode["on"] = False
                     reply(cid, "⏸️ صفقات الاختراق وإعادة الاختبار متوقفة.")
+                elif text.startswith("/bosf_on"):
+                    bosf["on"] = True
+                    reply(cid, "🧱 فلتر الكسر الضعيف شغال: ما في توصيات قوية/سريعة إذا القاع (للشراء) أو القمة (للبيع) "
+                               "غير محمية، يعني كسر الهيكل صار بدون سحب سيولة.")
+                elif text.startswith("/bosf_off"):
+                    bosf["on"] = False
+                    reply(cid, "🧱 فلتر الكسر الضعيف متوقف: جودة الهيكل بتظهر بالرسالة كمعلومة بس.")
+                elif text.startswith("/bos"):
+                    analyze()
+                    L_ = []
+                    for d_, nm_ in ((1, "شراء"), (-1, "بيع")):
+                        L_.append(f"{'🟢' if d_ == 1 else '🔴'} {nm_}: " + bos_text(bos_quality(snap["h1"], d_), d_)[3:])
+                    reply(cid, "🧱 جودة كسر الهيكل على H1\n" + "\n".join(L_) +
+                          f"\n\nاتجاه H4 الحالي: {nm(snap['t_hi'][1])}\n"
+                          f"فلتر الكسر الضعيف: {'شغال 🔒' if bosf['on'] else 'متوقف (معلومة بس)'} (/bosf_on /bosf_off)")
                 elif text.startswith("/timef_on"):
                     timef["on"] = True
                     reply(cid, "🔒 فلتر الوقت الميت شغال: ما في توصيات قوية/سريعة وقت استراحة غدا نيويورك، "
@@ -3278,6 +3379,7 @@ def commands():
                                f"السريعة: {'شغالة ⚡ (شروط أشد)' if fast_mode['on'] else 'متوقفة'}\n"
                                f"ICT: {'شغال 🎯' if ict_mode['on'] else 'متوقف'}\n"
                                f"فلتر الوقت الميت: {'شغال 🔒' if timef['on'] else 'متوقف'}\n"
+                               f"فلتر الكسر الضعيف: {'شغال 🧱' if bosf['on'] else 'متوقف'}\n"
                                f"الساعات: {'على مدار الساعة 🌍' if allday['on'] else 'لندن+نيويورك فقط'}\n"
                                f"الشروط: {'أصلية + خفيفة 🟡' if loose['on'] else 'أصلية بس 🔒'}\n"
                                f"بعد الهدف 1: {'وقف متحرك 📈' if trail['on'] else 'وقف ثابت عند الدخول ⚪'}\n"
@@ -3291,7 +3393,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
