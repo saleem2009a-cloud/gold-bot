@@ -2716,12 +2716,24 @@ def news_text():
 
 
 # ---------------- تليجرام ----------------
+# ناس إضافيين بتوصلهن التوصيات (أرقام chat id مفصولة بفاصلة) — EXTRA_CHATS على Render
+EXTRA = [x.strip() for x in os.getenv("EXTRA_CHATS", "").split(",") if x.strip()]
+# الأوامر المسموحة للإضافيين (قراءة بس، ما بيقدروا يغيروا إعدادات البوت)
+VIEW_CMDS = ("/start", "/id", "/price", "/tawsiya", "/levels", "/cam", "/time", "/bos", "/ict",
+             "/news", "/stats", "/week", "/status")
+asked = set()                                    # الغرباء اللي انبعت عنهم إشعار للمالك
+
+
 def send(text):
     if not TOKEN or not CHAT:
         print(text, flush=True)
         return
-    requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                  data={"chat_id": CHAT, "text": text}, timeout=15)
+    for c in [CHAT] + [x for x in EXTRA if x != str(CHAT)]:
+        try:
+            requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                          data={"chat_id": c, "text": text}, timeout=15)
+        except Exception as e:
+            print(f"[send] {c}: {e}", flush=True)
 
 
 def reply(chat_id, text):
@@ -3357,6 +3369,25 @@ def commands():
                 if not CHAT:
                     CHAT = str(cid)
                     print(f"[commands] CHAT_ID auto-set to {CHAT}", flush=True)
+                if str(cid) != str(CHAT):
+                    who = msg.get("from", {})
+                    name = " ".join(x for x in (who.get("first_name"), who.get("last_name")) if x) or "؟"
+                    if str(cid) not in EXTRA:
+                        reply(cid, f"👋 أهلاً {name}! رقمك: {cid}\nابعت هالرقم لصاحب البوت ليضيفك.")
+                        if cid not in asked:
+                            asked.add(cid)
+                            send_owner = f"👤 شخص جديد بعت للبوت: {name}" + (
+                                f" (@{who['username']})" if who.get("username") else "") + (
+                                f"\nرقمه: {cid}\nلتضيفه: على Render ← Environment حط EXTRA_CHATS = {cid}"
+                                "\n(إذا في أكتر من شخص افصل بينهن بفاصلة: 111,222)")
+                            reply(CHAT, send_owner)
+                        continue
+                    if not text.startswith(VIEW_CMDS) or text.startswith("/stats_reset"):
+                        reply(cid, "🔒 هالأمر لصاحب البوت بس. المتاح إلك:\n" + " ".join(VIEW_CMDS))
+                        continue
+                if text.startswith("/id"):
+                    reply(cid, f"رقمك: {cid}")
+                    continue
                 if text.startswith("/tawsiya"):
                     reply(cid, "⏳ جاري التحليل...")
                     rr = analyze()
@@ -3635,6 +3666,7 @@ def commands():
                                f"كامارلا: {'شغالة 📐' if cam['on'] else 'متوقفة'}\n"
                                f"Spring/Upthrust: {('شغال 🌱' + (' (مع الترند بس)' if spring['trend_only'] else '')) if spring['on'] else 'متوقف'}\n"
                                f"افتتاح نيويورك: {('شغال 🗽' + (' (مع الترند بس)' if amd['trend_only'] else '')) if amd['on'] else 'متوقف'}\n"
+                               f"المشتركين الإضافيين: {len(EXTRA)}\n"
                                f"ORB: اختراق {('شغال 🏁' + (' (مع الترند)' if orb['brk_trend'] else '')) if orb['brk'] else 'متوقف'}"
                                f" | فاشل {('شغال 🔁' + (' (مع الترند)' if orb['fail_trend'] else '')) if orb['fail'] else 'متوقف'}\n"
                                f"فلتر الأخبار: {'شغال 📰' if news['on'] else 'متوقف'}"
