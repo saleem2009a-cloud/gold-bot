@@ -2804,15 +2804,16 @@ NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 NEWS_BEFORE = int(os.getenv("NEWS_BEFORE", "30"))     # دقائق قبل الخبر
 NEWS_AFTER = int(os.getenv("NEWS_AFTER", "30"))       # دقائق بعد الخبر
 NEWS_CCY = {c.strip().upper() for c in os.getenv("NEWS_CCY", "USD").split(",") if c.strip()}
-news = {"on": os.getenv("NEWS_ON", "1") == "1", "events": [], "t": 0, "err": "", "warned": set()}
+news = {"on": os.getenv("NEWS_ON", "1") == "1", "events": [], "t": 0, "err": "", "warned": set(),
+        "ok_t": 0, "wait": 600}                         # ok_t: آخر تحميل ناجح، wait: مهلة إعادة المحاولة بعد الفشل
 
 
 def news_load(force=False):
     """يجيب أخبار الأسبوع مرة كل 3 ساعات (المصدر يحظر الطلبات الكثيرة). يحتفظ بآخر نسخة سليمة عند الفشل."""
     if not force and news["events"] and time.time() - news["t"] < 3 * 3600:
         return news["events"]
-    if not force and not news["events"] and news["err"] and time.time() - news["t"] < 600:
-        return news["events"]                            # فشل قبل قليل، لا نعيد بسرعة
+    if news["err"] and time.time() - news["t"] < news["wait"]:
+        return news["events"]                            # فشل قبل قليل، لا نعيد بسرعة (حتى مع force)
     try:
         r = requests.get(NEWS_URL, timeout=20, headers={"User-Agent": "Mozilla/5.0 gold-bot"})
         r.raise_for_status()
@@ -2828,10 +2829,13 @@ def news_load(force=False):
                 continue
             ev.append({"t": t, "title": x.get("title", "?"), "ccy": x.get("country", ""),
                        "fc": x.get("forecast") or "", "prev": x.get("previous") or ""})
-        news.update(events=sorted(ev, key=lambda e: e["t"]), t=time.time(), err="")
+        news.update(events=sorted(ev, key=lambda e: e["t"]), t=time.time(), err="", ok_t=time.time(), wait=600)
         print(f"[news] loaded {len(ev)} high-impact events", flush=True)
     except Exception as e:
-        news.update(err=str(e)[:120], t=time.time())
+        # 429 = المصدر حاظرنا مؤقتاً: كل ما نلح أكتر بيطول الحظر، فمنضاعف المهلة (10د ← 20 ← 40 ... لحد 3 ساعات)
+        busy429 = "429" in str(e)
+        news.update(err=("المصدر رافض الطلبات مؤقتاً (429)" if busy429 else str(e)[:120]), t=time.time(),
+                    wait=min(news["wait"] * 2, 3 * 3600) if busy429 else 600)
         print(f"[news] error: {e}", flush=True)
     return news["events"]
 
@@ -3942,7 +3946,8 @@ def commands():
                                f"ORB: اختراق {('شغال 🏁' + (' (مع الترند)' if orb['brk_trend'] else '')) if orb['brk'] else 'متوقف'}"
                                f" | فاشل {('شغال 🔁' + (' (مع الترند)' if orb['fail_trend'] else '')) if orb['fail'] else 'متوقف'}\n"
                                f"فلتر الأخبار: {'شغال 📰' if news['on'] else 'متوقف'}"
-                               f"{(' ⚠️ ' + news['err']) if news['err'] else ''}\n"
+                               f"{(' ⚠️ ' + news['err']) if news['err'] else ''}"
+                               f"{(' | معي ' + str(len(news['events'])) + ' خبر من قبل ' + str(int((time.time() - news['ok_t']) / 3600)) + ' ساعة ✅') if news['events'] else (' | ❌ ما في أخبار محمّلة' if news['on'] else '')}\n"
                                f"البيانات: {used['sym']}"
                                f"{(' ⚠️ ' + td_err['msg']) if TD_KEY and td_err['msg'] else ''}\n"
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
