@@ -886,7 +886,10 @@ def cam_check(price, h1, t_d1=0, m15=None):
     elif "R3" not in cam["hit"] and price >= lv["R3"] - tol:
         cam["hit"].add("R3")
         msgs.append(f"🔴 كامارلا: السعر وصل R3 ({lv['R3']:.2f}) — الآن {price:.2f}\n"
-                    f"منطقة ارتداد محتملة للبيع. راقب شمعة رفض قبل أي دخول. R4 {lv['R4']:.2f} = حد الاختراق."
+                    f"منطقة ارتداد محتملة للبيع. "
+                    + ("البوت رح يراقب شمعة الرفض عنك ويبعتلك Upthrust 🔴 إذا تأكدت." if spring["on"]
+                       else "راقب شمعة رفض قبل أي دخول.")
+                    + f" R4 {lv['R4']:.2f} = حد الاختراق."
                     + ("\n" + trend_note[1] if t_d1 == 1 else ""))
     if "S4" not in cam["hit"] and price <= lv["S4"] - tol:
         cam["hit"].update({"S4", "S3"})
@@ -896,7 +899,10 @@ def cam_check(price, h1, t_d1=0, m15=None):
     elif "S3" not in cam["hit"] and price <= lv["S3"] + tol:
         cam["hit"].add("S3")
         msgs.append(f"🟢 كامارلا: السعر وصل S3 ({lv['S3']:.2f}) — الآن {price:.2f}\n"
-                    f"منطقة ارتداد محتملة للشراء. راقب شمعة رفض قبل أي دخول. S4 {lv['S4']:.2f} = حد الكسر."
+                    f"منطقة ارتداد محتملة للشراء. "
+                    + ("البوت رح يراقب شمعة الرفض عنك ويبعتلك Spring 🟢 إذا تأكدت." if spring["on"]
+                       else "راقب شمعة رفض قبل أي دخول.")
+                    + f" S4 {lv['S4']:.2f} = حد الكسر."
                     + ("\n" + trend_note[-1] if t_d1 == -1 else ""))
     for m in msgs:
         nb = news_block()
