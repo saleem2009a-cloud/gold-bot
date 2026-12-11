@@ -1281,7 +1281,7 @@ ORB_RMAX = float(os.getenv("ORB_RMAX", "3.0"))   # أعرض من هيك = ستو
 orb = {"brk": os.getenv("ORB_BRK", "0") == "1", "fail": os.getenv("ORB_FAIL", "1") == "1",  # الاختراق مطفي افتراضياً (11-12: /orbbt خسران بالنصّين)
        "brk_trend": os.getenv("ORB_BRK_TREND", "1") == "1",       # الاختراق مع الترند بس (افتراضي)
        "fail_trend": os.getenv("ORB_FAIL_TREND", "0") == "1",
-       "sent": set()}
+       "sent": set(), "open": []}           # open: صفقات ORB المبعوتة، منتابعها لحد ما تسكّر وتنسجل بـ /stats
 
 
 def _utc_idx(df):
@@ -1412,8 +1412,50 @@ def orb_check(m15, t_d1=0):
             nb = news_block()
             send(orb_text(s, sess) + (f"\n📰 انتبه: خبر قوي قريب ({nb['title']})." if nb else "")
                  + "\n(إشارة ORB — القرار إلك)")
+            if typ == "fail":
+                orb["open"].append({**s, "kind": "orb", "bar": tb, "tp1_sent": False})
     if len(orb["sent"]) > 40:
         orb["sent"] = set(sorted(orb["sent"])[-12:])
+
+
+def orb_track(m15):
+    """بتتابع صفقات ORB المبعوتة على شموع M15 المسكّرة: تنبيه عند الهدف 1 (انقل الوقف للدخول)،
+    ورسالة إغلاق، وتسجيل النتيجة بـ /stats. (بعد الهدف 1 الوقف ثابت عند الدخول، متل ما بيوصلك.)
+    ملاحظة: الصفقات المفتوحة بتضيع إذا Render عمل إعادة تشغيل."""
+    if not orb["open"] or m15 is None or len(m15) < 3:
+        return
+    closed = m15.iloc[:-1]
+    idx = _utc_idx(closed)
+    keep = []
+    for p in orb["open"]:
+        i0 = int(idx.searchsorted(p["bar"], side="right"))   # أول شمعة بعد شمعة الإشارة
+        n_after = len(closed) - i0
+        if n_after <= 0:
+            keep.append(p)
+            continue
+        info = {}
+        mb = min(ORB_MAXBARS, n_after)
+        R_, _ = sim_trade(closed, i0, p["dir"], p["entry"], p["sl"], p["tp1"], p["tp"], mb, False, info)
+        d, risk = p["dir"], abs(p["entry"] - p["sl"])
+        if info["hit"] is None and n_after < ORB_MAXBARS:
+            if info["be"] and not p["tp1_sent"]:
+                p["tp1_sent"] = True
+                send(f"🔔 ORB: وصل السعر الهدف 1 ({p['tp1']:.2f}). انقل الوقف إلى الدخول {p['entry']:.2f}.")
+            keep.append(p)
+            continue
+        side = "شراء" if d == 1 else "بيع"
+        if info["hit"] == "tp":
+            res, msg = "tp", f"🎯 ORB: تحقق الهدف النهائي لصفقة {side} من {p['entry']:.2f}! ربح {R_:+.1f}R ✅"
+        elif info["hit"] == "stop" and info["be"]:
+            res, msg = "be", f"⚪ ORB: صفقة {side} من {p['entry']:.2f} سكّرت على الدخول بعد الهدف 1 (تعادل)."
+        elif info["hit"] == "stop":
+            res, msg = "sl", f"🛑 ORB: صفقة {side} من {p['entry']:.2f} ضربت الوقف ({R_:+.1f}R)."
+        else:
+            res, msg = "exp", (f"⌛ ORB: خلصت الـ4 ساعات لصفقة {side} من {p['entry']:.2f}. سكّرها هلأ "
+                               f"({R_:+.1f}R تقريباً).")
+        send(msg)
+        journal_add(p["kind"], d, p["entry"], res, R_ if risk else 0.0)
+    orb["open"] = keep
 
 
 def run_orb_bt(cid):
@@ -2294,7 +2336,7 @@ def trail_level(d, entry, risk, best):
     return max(lvl, entry) if d == 1 else min(lvl, entry)
 
 
-def sim_trade(raw, i, d, entry, sl, tp1, tp, maxbars, tr=False):
+def sim_trade(raw, i, d, entry, sl, tp1, tp, maxbars, tr=False, info=None):
     """بترجع (R، رقم شمعة الخروج). tr=True: وقف متحرك بعد الهدف 1 بدل وقف التعادل الثابت.
     جوا الشمعة الواحدة منفحص الوقف أولاً (الأسوأ)، والوقف الجديد بيشتغل من الشمعة اللي بعدها."""
     n, risk, be, stop = len(raw), abs(entry - sl), False, sl
@@ -2303,8 +2345,12 @@ def sim_trade(raw, i, d, entry, sl, tp1, tp, maxbars, tr=False):
     for j in range(i, end):
         hi, lo = float(raw["High"].iloc[j]), float(raw["Low"].iloc[j])
         if (lo <= stop) if d == 1 else (hi >= stop):
+            if info is not None:
+                info.update(hit="stop", be=be)
             return ((stop - entry) * d / risk if be else -1.0), j
         if (hi >= tp) if d == 1 else (lo <= tp):
+            if info is not None:
+                info.update(hit="tp", be=be)
             return (tp - entry) * d / risk, j
         if not be and ((hi >= tp1) if d == 1 else (lo <= tp1)):
             be, stop = True, entry
@@ -2312,6 +2358,8 @@ def sim_trade(raw, i, d, entry, sl, tp1, tp, maxbars, tr=False):
             best = max(best, hi) if d == 1 else min(best, lo)
             nl = trail_level(d, entry, risk, best)
             stop = max(stop, nl) if d == 1 else min(stop, nl)
+    if info is not None:
+        info.update(hit=None, be=be)
     return (float(raw["Close"].iloc[end - 1]) - entry) * d / risk, end - 1
 
 
@@ -2523,7 +2571,7 @@ def fmt(r, header="تحليل الذهب", full=False):
 
 
 # ---------------- سجل النتائج (محفوظ برسالة مثبتة على تليجرام) ----------------
-KINDS = {"strong": "قوية 🚨", "fast": "سريعة ⚡", "range": "نطاق 🔄", "scalp": "سكالب ⚡⚡", "light": "خفيفة 🟡", "trend": "ترند 📈", "brt": "اختراق 🔁", "ict": "ICT 🎯"}
+KINDS = {"strong": "قوية 🚨", "fast": "سريعة ⚡", "range": "نطاق 🔄", "scalp": "سكالب ⚡⚡", "light": "خفيفة 🟡", "trend": "ترند 📈", "brt": "اختراق 🔁", "ict": "ICT 🎯", "orb": "ORB فاشل 🔁"}
 RES = {"tp": "🎯 هدف", "tr": "📈 وقف متحرك بربح", "sl": "🛑 وقف", "be": "⚪ تعادل", "exp": "⌛ انتهت"}
 JTAG = "📒 سجل البوت (لا تحذف ولا تلغي تثبيت هالرسالة)\n"
 
@@ -2577,6 +2625,8 @@ def journal_parse(txt):
             db["k"].setdefault(k, zk())
             for r_ in RES:
                 db["k"][k].setdefault(r_, 0)
+            if "expw" not in db["k"][k]:                 # الصفقات اللي انتهت مدتها بربح (من آخر الصفقات المحفوظة)
+                db["k"][k]["expw"] = sum(1 for x in db["last"] if x[0] == k and x[3] == "exp" and x[4] > 0)
         return db
     except Exception as e:
         print(f"[journal] parse error: {e}", flush=True)
@@ -2608,6 +2658,8 @@ def journal_add(kind, d, entry, res, r_mult):
         db = journal["db"]
         k = db["k"][kind]
         k[res] += 1
+        if res == "exp" and r_mult > 0:
+            k["expw"] = k.get("expw", 0) + 1                # انتهت مدتها وهي ربحانة = نجاح
         k["R"] = round(k["R"] + r_mult, 2)
         db["last"].append([kind, d, round(entry, 1), res, round(r_mult, 2),
                            local_now().strftime("%m-%d %H:%M")])
@@ -2646,7 +2698,7 @@ def stats_text():
             L.append(f"{name}: لا صفقات بعد")
             continue
         L.append(f"{name}: {n} صفقة | 🎯{x['tp']} 📈{x.get('tr', 0)} 🛑{x['sl']} ⚪{x['be']} ⌛{x['exp']}")
-        L.append(f"   نسبة النجاح {100 * (x['tp'] + x.get('tr', 0)) / n:.0f}% | المجموع {x['R']:+.1f}R | المتوسط {x['R'] / n:+.2f}R")
+        L.append(f"   نسبة النجاح {100 * (x['tp'] + x.get('tr', 0) + x.get('expw', 0)) / n:.0f}% | المجموع {x['R']:+.1f}R | المتوسط {x['R'] / n:+.2f}R")
     if db["last"]:
         L += ["", "آخر الصفقات:"]
         for kind, d, e, res, rm, t in db["last"][-10:][::-1]:
@@ -3535,6 +3587,7 @@ def loop():
                 print(f"[amd] error: {e}", flush=True)
             try:
                 orb_check(snap.get("m15"), r.get("t_d1", 0))
+                orb_track(snap.get("m15"))
             except Exception as e:
                 print(f"[orb] error: {e}", flush=True)
             try:
