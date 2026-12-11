@@ -3580,10 +3580,9 @@ def commands():
                         bt["running"] = True
                         threading.Thread(target=run_orb_bt, args=(cid,), daemon=True).start()
                 elif text.startswith("/orb_on"):
-                    orb.update(brk=True, fail=True)
-                    reply(cid, "🏁 إشارات ORB مفعّلة (لندن + نيويورك): اختراق نطاق أول نص ساعة"
-                               + (" مع الترند بس" if orb["brk_trend"] else "")
-                               + " + اختراق فاشل" + (" مع الترند بس." if orb["fail_trend"] else "."))
+                    orb.update(fail=True)                  # الاختراق العادي مطفي (خسران بالباك تست)
+                    reply(cid, "🔁 إشارات ORB مفعّلة (لندن + نيويورك): اختراق فاشل لنطاق أول نص ساعة"
+                               + (" مع الترند بس." if orb["fail_trend"] else "."))
                 elif text.startswith("/orb_off"):
                     orb.update(brk=False, fail=False)
                     reply(cid, "⏸️ إشارات ORB متوقفة.")
