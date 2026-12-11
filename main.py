@@ -2,6 +2,7 @@ import os, re, time, json, threading
 from datetime import datetime, timezone, timedelta
 import requests
 import pandas as pd
+import numpy as np
 import gc
 from flask import Flask
 
@@ -1483,6 +1484,251 @@ def run_orb_bt(cid):
                 orb[typ] = False
                 L.append(f"🔴 ما نجح (أقل من 20 صفقة أو خسران بنص) ← انطفى حسب الاتفاق. "
                          f"لتثبيت الإطفاء: ORB_{env_}=0 على Render.")
+        reply(cid, "\n".join(L))
+    except Exception as e:
+        reply(cid, f"❌ فشل الاختبار: {e}")
+    finally:
+        bt["running"] = False
+
+
+# ---------------- سحب السيولة 💧 (Liquidity Sweep) ----------------
+# الفكرة: فوق القمم وتحت القيعان المعروفة في ستوبات كتير. السعر بيسحبها (ذيل برا المستوى وإغلاق جوّا)،
+# وبعدين بيكسر الهيكل الصغير بعكس السحب (CHoCH) ← هون الدخول. الوقف ورا ذيل السحب، هدف 1R ثم 2R.
+# المستويات: قمة/قاع امبارح، قمة/قاع آسيا، قمم/قيعان متساوية (Equal Highs/Lows)، وآخر قمة/قاع سوينغ على M15.
+# مختلف عن ICT 🎯: ما في شرط Kill Zone ولا رجوع لـFVG (هاد اللي خلّى ICT يطلع صفر صفقات)، وشغال 24 ساعة.
+SWP_MAXBARS = 16                  # أقصى مدة للصفقة: 4 ساعات
+SWP_CONF = 8                      # كسر الهيكل لازم يصير خلال 8 شمعات (ساعتين) من السحب
+swp = {"on": os.getenv("SWP_ON", "1") == "1", "trend_only": os.getenv("SWP_TREND_ONLY", "0") == "1",
+       "sent": set()}
+
+
+def swp_arrays(m15):
+    """تحضير المصفوفات مرة وحدة (للفحص المباشر وللباك تست)"""
+    idx = _utc_idx(m15)
+    days = np.array(session_day(idx))
+    return {"H": m15["High"].to_numpy(float), "L": m15["Low"].to_numpy(float),
+            "C": m15["Close"].to_numpy(float), "O": m15["Open"].to_numpy(float),
+            "A": atr(m15).to_numpy(float), "day": days, "hr": np.array(idx.hour), "idx": m15.index}
+
+
+def swp_levels(X, s):
+    """مستويات السيولة اللي لسا ما انسحبت قبل الشمعة s: [(الاسم، المستوى، 1=قاع/-1=قمة)]"""
+    H, L, A, day, hr = X["H"], X["L"], X["A"], X["day"], X["hr"]
+    out = []
+    a = A[s - 1]
+    t0 = s
+    while t0 > 0 and day[t0 - 1] == day[s]:
+        t0 -= 1                                          # أول شمعة باليوم الحالي
+    today_h = H[t0:s].max() if s > t0 else -np.inf
+    today_l = L[t0:s].min() if s > t0 else np.inf
+    # 1) قمة وقاع امبارح (إذا لسا ما انضربت اليوم)
+    p0 = t0
+    while p0 > 0 and day[p0 - 1] == day[t0 - 1]:
+        p0 -= 1
+    if t0 - p0 >= 40:
+        ph, pl = H[p0:t0].max(), L[p0:t0].min()
+        if today_h < ph:
+            out.append(("قمة امبارح", ph, -1))
+        if today_l > pl:
+            out.append(("قاع امبارح", pl, 1))
+    # 2) آسيا: من بداية اليوم لحد 07:00 UTC، والسحب بعدها
+    if 7 <= hr[s] < 21:
+        asia = [k for k in range(t0, s) if hr[k] >= 21 or hr[k] < 7]
+        if len(asia) >= 16:
+            ah, al = H[asia].max(), L[asia].min()
+            last = asia[-1] + 1
+            if last >= s or H[last:s].max() < ah:
+                out.append(("قمة آسيا", ah, -1))
+            if last >= s or L[last:s].min() > al:
+                out.append(("قاع آسيا", al, 1))
+    # 3) قمم/قيعان متساوية: قمتين سوينغ (فراكتل 2) بآخر 24 ساعة، الفرق بيناتهم أقل من 0.15 ATR
+    lo_k = max(2, s - 96)
+    for side, P, ext in ((-1, H, np.max), (1, L, np.min)):
+        piv = [k for k in range(lo_k, s - 2)
+               if (P[k] >= P[k - 2:k + 3].max() if side == -1 else P[k] <= P[k - 2:k + 3].min())]
+        found = None
+        for b in range(len(piv) - 1, 0, -1):
+            for c in range(b - 1, -1, -1):
+                k1, k2 = piv[c], piv[b]
+                if k2 - k1 < 4 or abs(P[k1] - P[k2]) > 0.15 * a:
+                    continue
+                lv = ext([P[k1], P[k2]])
+                between = P[k1 + 1:k2]
+                after = P[k2 + 1:s]
+                # ما لازم شي بين القمتين ولا بعدهن يكون كسر المستوى
+                if side == -1 and (between.max(initial=-np.inf) > lv or after.max(initial=-np.inf) > lv):
+                    continue
+                if side == 1 and (between.min(initial=np.inf) < lv or after.min(initial=np.inf) < lv):
+                    continue
+                found = lv
+                break
+            if found is not None:
+                break
+        if found is not None:
+            out.append(("قمم متساوية" if side == -1 else "قيعان متساوية", float(found), side))
+    # 4) آخر قمة/قاع سوينغ واضح (فراكتل 5) بآخر 24 ساعة، لسا ما انضرب
+    for side, P in ((-1, H), (1, L)):
+        for k in range(s - 6, max(5, s - 96) - 1, -1):
+            seg = P[k - 5:k + 6]
+            if (side == -1 and P[k] >= seg.max()) or (side == 1 and P[k] <= seg.min()):
+                after = P[k + 1:s]
+                if (side == -1 and after.max() <= P[k]) or (side == 1 and after.min() >= P[k]):
+                    out.append(("قمة سوينغ" if side == -1 else "قاع سوينغ", float(P[k]), side))
+                break
+    return out
+
+
+def swp_eval(X, j, t_d1=0):
+    """هل الشمعة j (مسكّرة) هي تأكيد صفقة سحب سيولة؟ بترجع dict أو None."""
+    H, L, C, O, A = X["H"], X["L"], X["C"], X["O"], X["A"]
+    if j < 200:
+        return None
+    a = A[j - 1]
+    if not a > 0 or H[j] - L[j] > 3 * a:
+        return None
+    for d in (1, -1):
+        # شمعة التأكيد: باتجاهنا وجسمها محترم
+        if (C[j] - O[j]) * d < 0.3 * a:
+            continue
+        for s in range(j, max(j - SWP_CONF, 0) - 1, -1):
+            if H[s] - L[s] > 3 * a:
+                continue
+            ext = L[s] if d == 1 else H[s]
+            # ذيل السحب لازم يكون أبعد نقطة من السحب لهلأ
+            if (d == 1 and L[s:j + 1].min() < ext) or (d == -1 and H[s:j + 1].max() > ext):
+                continue
+            # كسر الهيكل الصغير: إغلاق ورا قمة (أو قاع) آخر 3 شمعات قبل السحب، وأول مرة يصير
+            choch = H[max(0, s - 3):s].max() if d == 1 else L[max(0, s - 3):s].min()
+            if (C[j] - choch) * d <= 0 or any((C[k] - choch) * d > 0 for k in range(s, j)):
+                continue
+            cache = X.setdefault("_lv", {})
+            if s not in cache:
+                cache[s] = swp_levels(X, s)
+            hit = None
+            for name, lv, side in cache[s]:
+                if side != d:
+                    continue
+                depth = (lv - ext) * d                   # قديش طلع برا المستوى
+                if 0.05 * a <= depth <= 1.5 * a and (C[s] - lv) * d > 0:
+                    if hit is None or depth < hit[2]:
+                        hit = (name, lv, depth)
+            if not hit:
+                continue
+            sl = ext - d * 0.2 * a
+            risk = max(abs(C[j] - sl), 0.5 * a, 2.0)
+            if risk > 2.5 * a:
+                continue
+            e = C[j]
+            return {"dir": d, "entry": e, "sl": e - d * risk, "tp1": e + d * risk, "tp": e + d * 2 * risk,
+                    "risk": risk, "name": hit[0], "lv": hit[1], "ext": ext, "choch": choch, "s": s, "i": j,
+                    "bar": X["idx"][j], "with_": 1 if d == t_d1 else (0 if t_d1 == 0 else -1)}
+    return None
+
+
+def swp_text(s):
+    buy = s["dir"] == 1
+    tr = {1: "✅ مع الترند اليومي.", 0: "⚪ الترند اليومي محايد.",
+          -1: "⚠️ ضد الترند اليومي: لوت صغير أو لا تدخل."}[s["with_"]]
+    return (f"💧 سحب سيولة — {'شراء ↑' if buy else 'بيع ↓'}\n"
+            f"السعر سحب {s['name']} ({s['lv']:.2f}) لـ{s['ext']:.2f} ورجع سكّر {'فوقها' if buy else 'تحتها'}،\n"
+            f"وبعدين كسر الهيكل {'لفوق' if buy else 'لتحت'} ({s['choch']:.2f}) على M15.\n\n"
+            f"📥 دخول {'شراء' if buy else 'بيع'}: {s['entry']:.2f}\n"
+            f"🛑 وقف: {s['sl']:.2f} (مخاطرة {s['risk']:.2f}$)\n"
+            f"🎯 هدف 1: {s['tp1']:.2f} | هدف 2: {s['tp']:.2f}\n"
+            f"⏰ إذا ما ضرب شي خلال 4 ساعات سكّرها.\n"
+            f"{tr}")
+
+
+def swp_check(m15, t_d1=0):
+    if not swp["on"] or m15 is None or len(m15) < 260:
+        return
+    now = pd.Timestamp.now(tz="UTC")
+    w = m15.iloc[-400:-1]                                # آخر شمعة لسا ما سكّرت
+    X = swp_arrays(w)
+    s = swp_eval(X, len(w) - 1, t_d1)
+    if not s:
+        return
+    tb = pd.Timestamp(s["bar"])
+    tb = tb.tz_convert("UTC") if tb.tzinfo else tb.tz_localize("UTC")
+    if tb < now - pd.Timedelta(minutes=35):
+        return                                           # إشارة قديمة (بعد إعادة تشغيل)
+    key = (str(X["day"][s["s"]]), s["name"], s["dir"])
+    if key in swp["sent"]:
+        return                                           # مرة وحدة لكل مستوى باليوم
+    swp["sent"].add(key)
+    if len(swp["sent"]) > 60:
+        swp["sent"] = set(sorted(swp["sent"])[-20:])
+    if swp["trend_only"] and s["with_"] == -1:
+        return
+    nb = news_block()
+    send(swp_text(s) + (f"\n📰 انتبه: خبر قوي قريب ({nb['title']})." if nb else "")
+         + "\n(إشارة سحب سيولة — القرار إلك)")
+
+
+def run_swp_bt(cid):
+    """اختبار سحب السيولة على آخر ~60 يوم M15 بعد السبريد.
+    القاعدة: منخليه بس إذا ≥20 صفقة وربحان بالنصّين، وإلا بينطفي."""
+    try:
+        reply(cid, "⏳ اختبار سحب السيولة 💧 على آخر ~60 يوم M15...")
+        raw = get_raw("15m", "60d")
+        if raw.index.tz is None:
+            raw.index = raw.index.tz_localize("UTC")
+        d1 = get_raw("1d", "2y")
+        d1_dates = [x.date() for x in d1.index]
+        X = swp_arrays(raw)
+        idx = _utc_idx(raw)
+        td_cache = {}
+        cats = ("all", "with", "neu", "against")
+        res = {c: [] for c in cats}
+        by_lv = {}
+        seen = set()
+        busy = -1
+        for j in range(200, len(raw) - 2):
+            if j <= busy or idx[j].weekday() >= 5:
+                continue
+            day = idx[j].date()
+            if day not in td_cache:
+                sub = d1[[x < day for x in d1_dates]]
+                td_cache[day] = trend(sub) if len(sub) >= 60 else 0
+            s = swp_eval(X, j, td_cache[day])
+            if not s:
+                continue
+            key = (str(X["day"][s["s"]]), s["name"], s["dir"])
+            if key in seen:
+                continue
+            seen.add(key)
+            R, k = sim_r(raw, j + 1, s["dir"], s["entry"], s["sl"], s["tp1"], s["tp"], SWP_MAXBARS)
+            busy = k
+            r = R - SPREAD / s["risk"]
+            res["all"].append(r)
+            res[{1: "with", 0: "neu", -1: "against"}[s["with_"]]].append(r)
+            by_lv.setdefault(s["name"], []).append(r)
+        ndays = max((raw.index[-1] - raw.index[0]).days, 1)
+
+        def ok(r):
+            h = len(r) // 2
+            return len(r) >= 20 and stats(r[:h])["avg"] > 0 and stats(r[h:])["avg"] > 0
+
+        L = [f"📊 سحب السيولة 💧 (بعد سبريد {SPREAD}$، أقصى مدة 4 ساعات)",
+             f"بعد الهدف 1: {'📈 وقف متحرك' if trail['on'] else '⚪ وقف ثابت عند الدخول'}", ""]
+        for key, t_ in (("all", "الكل"), ("with", "✅ مع الترند"), ("neu", "⚪ ترند محايد"),
+                        ("against", "⚠️ ضد الترند")):
+            r = res[key]
+            h = len(r) // 2
+            L.append(f"{'✅' if ok(r) else '❌'} {t_}: {line(r)} | ~{len(r) / ndays * 7:.1f}/أسبوع")
+            if h:
+                L.append(f"   نص1 {stats(r[:h])['avg']:+.2f}R | نص2 {stats(r[h:])['avg']:+.2f}R")
+        L += ["", "حسب المستوى:"] + [f"   {n_}: {line(r)}" for n_, r in by_lv.items()]
+        wt = res["with"] + res["neu"]
+        if ok(res["all"]):
+            swp.update(on=True, trend_only=False)
+            L.append("\n🟢 ناجح ← سحب السيولة شغال بكل الاتجاهات.")
+        elif ok(wt):
+            swp.update(on=True, trend_only=True)
+            L.append("\n🟡 ناجح بس مش ضد الترند ← بيوصلك بس اللي مع الترند. لتثبيتها: SWP_TREND_ONLY=1 على Render.")
+        else:
+            swp["on"] = False
+            L.append("\n🔴 ما نجح (أقل من 20 صفقة أو خسران بنص) ← انطفى حسب الاتفاق. لتثبيت الإطفاء: SWP_ON=0 على Render.")
         reply(cid, "\n".join(L))
     except Exception as e:
         reply(cid, f"❌ فشل الاختبار: {e}")
@@ -3279,6 +3525,10 @@ def loop():
             except Exception as e:
                 print(f"[orb] error: {e}", flush=True)
             try:
+                swp_check(snap.get("m15"), r.get("t_d1", 0))
+            except Exception as e:
+                print(f"[swp] error: {e}", flush=True)
+            try:
                 kz_alerts()
             except Exception as e:
                 print(f"[kz] error: {e}", flush=True)
@@ -3580,6 +3830,19 @@ def commands():
                     else:
                         bt["running"] = True
                         threading.Thread(target=run_orb_bt, args=(cid,), daemon=True).start()
+                elif text.startswith("/sweepbt"):
+                    if bt["running"]:
+                        reply(cid, "اختبار شغال حالياً، انتظر النتيجة.")
+                    else:
+                        bt["running"] = True
+                        threading.Thread(target=run_swp_bt, args=(cid,), daemon=True).start()
+                elif text.startswith("/swp_on"):
+                    swp.update(on=True)
+                    reply(cid, "💧 إشارات سحب السيولة مفعّلة: سحب قمة/قاع امبارح أو آسيا أو قمم/قيعان متساوية "
+                               "← كسر هيكل على M15 ← دخول" + (" (مش ضد الترند)." if swp["trend_only"] else "."))
+                elif text.startswith("/swp_off"):
+                    swp["on"] = False
+                    reply(cid, "⏸️ إشارات سحب السيولة متوقفة.")
                 elif text.startswith("/orb_on"):
                     orb.update(fail=True)                  # الاختراق العادي مطفي (خسران بالباك تست)
                     reply(cid, "🔁 إشارات ORB مفعّلة (لندن + نيويورك): اختراق فاشل لنطاق أول نص ساعة"
@@ -3666,6 +3929,7 @@ def commands():
                                f"كامارلا: {'شغالة 📐' if cam['on'] else 'متوقفة'}\n"
                                f"Spring/Upthrust: {('شغال 🌱' + (' (مع الترند بس)' if spring['trend_only'] else '')) if spring['on'] else 'متوقف'}\n"
                                f"افتتاح نيويورك: {('شغال 🗽' + (' (مع الترند بس)' if amd['trend_only'] else '')) if amd['on'] else 'متوقف'}\n"
+                               f"سحب السيولة: {('شغال 💧' + (' (مش ضد الترند)' if swp['trend_only'] else '')) if swp['on'] else 'متوقف'}\n"
                                f"المشتركين الإضافيين: {len(EXTRA)}\n"
                                f"ORB: اختراق {('شغال 🏁' + (' (مع الترند)' if orb['brk_trend'] else '')) if orb['brk'] else 'متوقف'}"
                                f" | فاشل {('شغال 🔁' + (' (مع الترند)' if orb['fail_trend'] else '')) if orb['fail'] else 'متوقف'}\n"
@@ -3676,7 +3940,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
