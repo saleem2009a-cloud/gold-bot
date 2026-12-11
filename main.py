@@ -2810,8 +2810,95 @@ def trail_live(st, s, bars, prefix=""):
         send(f"{prefix}📈 حرّك الوقف إلى {s['sl']:.2f} (ربح مضمون {lock:+.1f}R)")
 
 
-# ---------------- تتبع الصفقة ----------------
+# ---------------- حفظ التوصية القوية المفتوحة (Render المجاني بيعمل إعادة تشغيل وبتضيع) ----------------
+# ---------------- تشخيص: ليش التوصيات القوية ما عم توصل؟ ----------------
+# كل "ظهور" لتوصية قوية (من أول فحص بيطلع فيه elite لحد ما يختفي) منعدّه مرة وحدة،
+# ومنسجل إذا انبعتت أو شو منعها. بينحفظ بالسجل المثبت ومنعرضه بـ /status.
+sdiag = {"cur": None}
+
+
+def sdiag_seen(d, why):
+    cur = sdiag["cur"]
+    if cur and cur["dir"] != d:
+        sdiag_end()
+        cur = None
+    if not cur:
+        cur = sdiag["cur"] = {"dir": d, "why": None, "sent": False}
+    if why:
+        cur["why"] = why
+
+
+def sdiag_end():
+    cur = sdiag["cur"]
+    sdiag["cur"] = None
+    if not cur:
+        return
+    try:
+        journal_load()
+        g = journal["db"].setdefault("diag", {"n": 0, "sent": 0, "why": {},
+                                              "since": local_now().strftime("%m-%d")})
+        g["n"] += 1
+        if cur["sent"]:
+            g["sent"] += 1
+        else:
+            w = cur["why"] or "غير معروف"
+            g["why"][w] = g["why"].get(w, 0) + 1
+        journal_save()
+    except Exception as e:
+        print(f"[diag] error: {e}", flush=True)
+
+
+def sdiag_text():
+    g = journal["db"].get("diag")
+    if not g:
+        return "التوصيات القوية: لسا ما ظهرت ولا وحدة من وقت ما بلّش العدّ"
+    why = "، ".join(f"{k} {v}" for k, v in sorted(g["why"].items(), key=lambda x: -x[1]))
+    return (f"التوصيات القوية من {g['since']}: ظهرت {g['n']} | انبعتت {g['sent']}"
+            + (f" | انمنعت: {why}" if why else ""))
+
+
+def active_persist():
+    try:
+        journal_load()
+        s = active["sig"]
+        journal["db"]["active_open"] = None if not s else {
+            "sig": {k: (float(s[k]) if k in ("entry", "sl", "sl0", "tp1", "tp") else int(s[k]))
+                    for k in ("dir", "entry", "sl", "sl0", "tp1", "tp") if s.get(k) is not None},
+            "kind": active.get("kind", "strong"), "be": bool(active["be"]), "best": active.get("best"),
+            "t0": str(active["t0"]), "t0_orig": str(active["t0_orig"])}
+        journal_save()
+    except Exception as e:
+        print(f"[active] persist error: {e}", flush=True)
+
+
+def active_restore():
+    try:
+        journal_load()
+        o = journal["db"].get("active_open")
+        if not o:
+            return
+        t_orig = pd.Timestamp(o["t0_orig"])
+        if pd.Timestamp.now(tz="UTC") - t_orig > pd.Timedelta(hours=24):
+            return
+        active.update(sig=o["sig"], kind=o["kind"], be=o["be"], best=o.get("best"),
+                      t0=pd.Timestamp(o["t0"]), t0_orig=t_orig)
+        s = o["sig"]
+        send(f"♻️ البوت تذكّر التوصية المفتوحة: {'شراء' if s['dir'] == 1 else 'بيع'} من {s['entry']:.2f}"
+             f" | الوقف {s['sl']:.2f} | الهدف {s['tp']:.2f}")
+    except Exception as e:
+        print(f"[active] restore error: {e}", flush=True)
+
+
 def track():
+    sl_ = lambda: (active["sig"] or {}).get("sl")
+    before = (id(active["sig"]), active["be"], sl_())
+    _track()
+    if (id(active["sig"]), active["be"], sl_()) != before:
+        active_persist()
+
+
+# ---------------- تتبع الصفقة ----------------
+def _track():
     s = active["sig"]
     if not s:
         return
@@ -3612,6 +3699,16 @@ def loop():
                              f"{' ✅ قوية' if r.get('elite') else (' ⚡ سريعة' if r.get('fast') else '')}"
                              f"{(' | ⏸️ خبر: ' + nb['title']) if nb else ''}")
             status["t"] = time.time()
+            if r.get("elite"):
+                sdiag_seen(r["dir"], "التلقائي مطفي" if not auto["on"] else
+                           "وقت توقف السوق" if not live_ok() else
+                           "خبر قوي" if nb else
+                           "في توصية مفتوحة" if active["sig"] is not None else
+                           "صفقة سريعة مفتوحة" if (scalp["sig"] and scalp["sig"]["dir"] == r["dir"]) else
+                           "انتظار ساعة بعد آخر توصية" if (r["dir"] == last["dir"] and time.time() - last["t"] <= COOLDOWN)
+                           else None)
+            else:
+                sdiag_end()
             if (auto["on"] and (r["elite"] or r.get("fast") or r.get("range")) and live_ok()
                     and not nb
                     and active["sig"] is None
@@ -3625,12 +3722,16 @@ def loop():
                     if (ai_state["rejected"] and ai_state["dir"] == r["dir"]
                             and (dt < 1800 or (same_px and dt < 6 * 3600))):
                         go = False                      # نفس الإشارة رُفضت قبل، لا تكرر المراجعة
+                        if r.get("elite"):
+                            sdiag_seen(r["dir"], "المراجعة الذكية رفضت")
                     else:
                         rev = ai_review(r)
                         rej = bool(rev and rev["verdict"] == "reject")
                         ai_state.update(dir=r["dir"], t=time.time(), rejected=rej, price=r["price"])
                         if rej:
                             go = False
+                            if r.get("elite"):
+                                sdiag_seen(r["dir"], "المراجعة الذكية رفضت")
                             side = "شراء" if r["dir"] == 1 else "بيع"
                             send(f"🧠 المراجعة الذكية رفضت إشارة {side} عند {r['price']:.2f}: {rev['reason']}")
                         r["ai"] = rev
@@ -3642,6 +3743,9 @@ def loop():
                     active.update(sig=r, t0=now, t0_orig=now, be=False, best=None,
                                   kind="strong" if r["elite"] else ("light" if r.get("light") else
                                                     ("range" if r.get("range") else "fast")))
+                    active_persist()
+                    if r["elite"] and sdiag["cur"]:
+                        sdiag["cur"]["sent"] = True
                     last.update(dir=r["dir"], t=time.time())
         except Exception as e:
             status["msg"] = f"error: {e}"
@@ -3996,6 +4100,7 @@ def commands():
                                f"Spring/Upthrust: {('شغال 🌱' + (' (مع الترند بس)' if spring['trend_only'] else '')) if spring['on'] else 'متوقف'}\n"
                                f"افتتاح نيويورك: {('شغال 🗽' + (' (مع الترند بس)' if amd['trend_only'] else '')) if amd['on'] else 'متوقف'}\n"
                                f"سحب السيولة: {('شغال 💧' + (' (مش ضد الترند)' if swp['trend_only'] else '')) if swp['on'] else 'متوقف'}\n"
+                               f"{sdiag_text()}\n"
                                f"المشتركين الإضافيين: {len(EXTRA)}\n"
                                f"ORB: اختراق {('شغال 🏁' + (' (مع الترند)' if orb['brk_trend'] else '')) if orb['brk'] else 'متوقف'}"
                                f" | فاشل {('شغال 🔁' + (' (مع الترند)' if orb['fail_trend'] else '')) if orb['fail'] else 'متوقف'}\n"
@@ -4039,6 +4144,7 @@ except Exception as e:
     print(f"[startup] {e}", flush=True)
 
 scalp_restore()
+active_restore()
 try:
     week_base()                                  # بداية عدّ الأسبوع (إذا ما في وحدة محفوظة)
 except Exception as e:
