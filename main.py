@@ -1071,7 +1071,8 @@ AMD_MANIP_END = (10, 0)          # التلاعب لازم يصير بأول ن�
 AMD_TRIG_END = (10, 15)          # آخر وقت لشمعة التأكيد
 AMD_EXIT = (10, 30)              # خروج بالوقت (نهاية التوسع)
 AMD_MANIP = float(os.getenv("AMD_MANIP", "0.5"))   # أقل عمق للتلاعب تحت/فوق الافتتاح (ATR M5)
-amd = {"on": os.getenv("AMD_ON", "1") == "1", "trend_only": os.getenv("AMD_TREND_ONLY", "0") == "1",
+amd = {"on": os.getenv("AMD_ON", "0") == "1",  # مطفي: /amdbt 11-12-2026 خسران (29 صفقة، -0.16R)
+       "trend_only": os.getenv("AMD_TREND_ONLY", "0") == "1",
        "day": None, "sig": None, "done": False}
 
 
