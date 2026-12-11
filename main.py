@@ -1498,7 +1498,8 @@ def run_orb_bt(cid):
 # مختلف عن ICT 🎯: ما في شرط Kill Zone ولا رجوع لـFVG (هاد اللي خلّى ICT يطلع صفر صفقات)، وشغال 24 ساعة.
 SWP_MAXBARS = 16                  # أقصى مدة للصفقة: 4 ساعات
 SWP_CONF = 8                      # كسر الهيكل لازم يصير خلال 8 شمعات (ساعتين) من السحب
-swp = {"on": os.getenv("SWP_ON", "1") == "1", "trend_only": os.getenv("SWP_TREND_ONLY", "0") == "1",
+swp = {"on": os.getenv("SWP_ON", "0") == "1",   # مطفي: /sweepbt 11-12-2026 خسران (12 صفقة، -0.52R)
+       "trend_only": os.getenv("SWP_TREND_ONLY", "0") == "1",
        "sent": set()}
 
 
