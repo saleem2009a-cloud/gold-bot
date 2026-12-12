@@ -3650,6 +3650,330 @@ def _scalp_step():
         scalp.update(sig=r, t0=now, t_orig=now, be=False, kind=kind, best=None)
 
 
+# ================= ₿ توصيات البتكوين (منفصلة عن الذهب، شغالة 24/7 حتى بالويكند) =================
+# الفكرة: مع الترند بس. ترند H4 + فوق/تحت EMA200 على H1 ← السعر يرجع لـEMA21 ← شمعة H1 تسكر وتكسر
+# قمة/قاع الشمعة اللي قبلها. الوقف ورا آخر قاع/قمة، الهدف 1 = 1R (نقل الوقف للدخول)، الهدف 2 = 2R.
+# التشغيل والإيقاف: /btc_on و /btc_off (بينحفظ بالسجل المثبت فبيضل حتى بعد إعادة التشغيل).
+BTC_CB = "https://api.exchange.coinbase.com/products/BTC-USD/candles"
+BTC_COST = float(os.getenv("BTC_COST", "0.0004"))   # سبريد/عمولة تقريبية كنسبة من السعر (للاختبار)
+BTC_MAXBARS = 48                                    # أقصى مدة للصفقة: 48 ساعة
+BTC_COOL = 4 * 3600                                 # 4 ساعات راحة بعد كل صفقة
+btc = {"on": os.getenv("BTC_ON", "1") == "1", "sig": None, "be": False, "t0": None, "t_open": None,
+       "last_bar": None, "last_exit": 0, "src": "", "loaded": False}
+btc_bt = {"running": False}
+_btc_cache = {}
+_btc_lock = threading.Lock()
+
+
+def btc_coinbase(gran, n):
+    """شموع BTC-USD من Coinbase (مجاني وبدون مفتاح، 300 شمعة بالطلب)"""
+    end = pd.Timestamp.now(tz="UTC").floor("min")
+    out = []
+    while sum(len(x) for x in out) < n:
+        start = end - pd.Timedelta(seconds=gran * 300)
+        j = requests.get(BTC_CB, params={"granularity": gran, "start": start.isoformat(),
+                                         "end": end.isoformat()},
+                         headers={"User-Agent": "gold-bot"}, timeout=20).json()
+        if not isinstance(j, list):
+            raise RuntimeError(str(j)[:150])
+        if not j:
+            break
+        out.append(pd.DataFrame(j, columns=["t", "Low", "High", "Open", "Close", "V"]))
+        end = start
+        if len(out) > 1:
+            time.sleep(0.25)                        # احترام حد الطلبات
+    df = pd.concat(out).drop_duplicates("t")
+    df.index = pd.to_datetime(df["t"], unit="s", utc=True)
+    return df[["Open", "High", "Low", "Close"]].astype(float).sort_index()
+
+
+def btc_yahoo(gran, n):
+    import yfinance as yf
+    interval, period = ("1h", "720d" if n > 1400 else "60d") if gran == 3600 else ("15m", "5d")
+    df = yf.download("BTC-USD", interval=interval, period=period, progress=False,
+                     auto_adjust=True, timeout=20)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df = df[["Open", "High", "Low", "Close"]].dropna()
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC")
+    return df.tail(n)
+
+
+def btc_get(gran, n, ttl=0):
+    """شموع مسكّرة بس (منشيل الشمعة اللي لسا ما سكرت)"""
+    k = (gran, n)
+    with _btc_lock:
+        if ttl and k in _btc_cache and time.time() - _btc_cache[k][0] < ttl:
+            return _btc_cache[k][1]
+        df = None
+        for src, fn in (("Coinbase", btc_coinbase), ("Yahoo", btc_yahoo)):
+            try:
+                df = fn(gran, n)
+                if len(df) >= min(n, 250) * 0.8:
+                    btc["src"] = src
+                    break
+            except Exception as e:
+                print(f"[btc] {src} {gran}: {e}", flush=True)
+            df = None
+        if df is None:
+            raise RuntimeError("no BTC data")
+        now = pd.Timestamp.now(tz="UTC")
+        df = df[df.index + pd.Timedelta(seconds=gran) <= now]
+        _btc_cache[k] = (time.time(), df)
+        return df
+
+
+def btc_prep(h1):
+    """كل المؤشرات مرة وحدة (للتحليل الحي وللاختبار)"""
+    c = h1["Close"]
+    h4 = h1.resample("4h").agg(OHLC).dropna()
+    c4 = h4["Close"]
+    e21_4, e50_4 = ema(c4, 21), ema(c4, 50)
+    t4 = pd.Series(np.where((c4 > e50_4) & (e21_4 > e50_4), 1,
+                            np.where((c4 < e50_4) & (e21_4 < e50_4), -1, 0)), index=h4.index)
+    t4 = t4.shift(1).reindex(h1.index, method="ffill").fillna(0)   # بس شموع H4 المسكّرة (بلا نظر للمستقبل)
+    return {"o": h1["Open"].values, "h": h1["High"].values, "l": h1["Low"].values, "c": c.values,
+            "e21": ema(c, 21).values, "e50": ema(c, 50).values, "e200": ema(c, 200).values,
+            "a": atr(h1).values, "rsi": rsi(c).values, "t4": t4.values, "idx": h1.index}
+
+
+def btc_eval(X, i):
+    """إشارة على الشمعة i (مسكّرة) أو None"""
+    if i < 250:
+        return None
+    o, h, l, c, a = X["o"], X["h"], X["l"], X["c"], X["a"][i]
+    e21, r = X["e21"][i], X["rsi"][i]
+    for d in (1, -1):
+        if X["t4"][i] != d:
+            continue
+        if (c[i] - X["e200"][i]) * d <= 0 or (e21 - X["e50"][i]) * d <= 0:
+            continue
+        if d == 1:
+            touch = l[i - 2:i + 1].min() <= e21 + 0.2 * a
+            trig = c[i] > e21 and c[i] > o[i] and c[i] > h[i - 1] and 45 <= r <= 70
+            stop = l[i - 4:i + 1].min() - 0.3 * a
+        else:
+            touch = h[i - 2:i + 1].max() >= e21 - 0.2 * a
+            trig = c[i] < e21 and c[i] < o[i] and c[i] < l[i - 1] and 30 <= r <= 55
+            stop = h[i - 4:i + 1].max() + 0.3 * a
+        if not (touch and trig):
+            continue
+        entry = c[i]
+        risk = max(abs(entry - stop), 0.8 * a)
+        if risk > 3 * a:
+            return None                                  # وقف كبير كتير، منتجاهل
+        return {"dir": d, "entry": entry, "sl": entry - d * risk, "sl0": entry - d * risk,
+                "tp1": entry + d * risk, "tp": entry + 2 * d * risk, "risk": risk,
+                "t": str(X["idx"][i]), "rsi": r}
+    return None
+
+
+def btc_sim(X, i, s):
+    """نتيجة الصفقة على شموع H1 اللي بعد الإشارة (الوقف قبل الهدف إذا انضربوا بنفس الشمعة)"""
+    d, sl, be = s["dir"], s["sl"], False
+    cost = BTC_COST * s["entry"] / s["risk"]
+    n = len(X["c"])
+    for j in range(i + 1, min(i + 1 + BTC_MAXBARS, n)):
+        hi, lo = X["h"][j], X["l"][j]
+        if (lo <= sl) if d == 1 else (hi >= sl):
+            return j, (0.0 if be else -1.0) - cost
+        if (hi >= s["tp"]) if d == 1 else (lo <= s["tp"]):
+            return j, 2.0 - cost
+        if not be and ((hi >= s["tp1"]) if d == 1 else (lo <= s["tp1"])):
+            be, sl = True, s["entry"]
+    j = min(i + BTC_MAXBARS, n - 1)
+    return j, (X["c"][j] - s["entry"]) * d / s["risk"] - cost
+
+
+def run_btc_bt(cid):
+    try:
+        reply(cid, "⏳ اختبار البتكوين على آخر سنة (شموع ساعة)... ممكن ياخد دقيقة.")
+        h1 = btc_get(3600, 24 * 365)
+        X = btc_prep(h1)
+        R, i, n, cool = [], 250, len(X["c"]), 0
+        while i < n - 1:
+            s = btc_eval(X, i) if i >= cool else None
+            if s:
+                j, r_ = btc_sim(X, i, s)
+                R.append((i, r_))
+                i, cool = j + 1, j + 1 + 4
+                continue
+            i += 1
+        if not R:
+            reply(cid, "₿ ما طلعت ولا صفقة بالاختبار.")
+            return
+        mid = 250 + (n - 250) // 2
+        h1_r = [r for k, r in R if k < mid]
+        h2_r = [r for k, r in R if k >= mid]
+        win = sum(1 for _, r in R if r > 0)
+        tot = sum(r for _, r in R)
+        ok = len(R) >= 20 and sum(h1_r) > 0 and sum(h2_r) > 0
+        reply(cid, f"₿ نتيجة اختبار البتكوين ({h1.index[0]:%Y-%m-%d} ← {h1.index[-1]:%Y-%m-%d}، {btc['src']})\n"
+                   f"الصفقات: {len(R)} | الرابحة: {win} ({100 * win / len(R):.0f}%)\n"
+                   f"المجموع: {tot:+.1f}R | المتوسط: {tot / len(R):+.2f}R (بعد السبريد)\n"
+                   f"النص الأول: {len(h1_r)} صفقة {sum(h1_r):+.1f}R\n"
+                   f"النص التاني: {len(h2_r)} صفقة {sum(h2_r):+.1f}R\n\n"
+                   + ("✅ ناجح حسب قاعدتك (20 صفقة أو أكتر + ربح بالنصين). خليه شغال."
+                      if ok else "❌ ما نجح حسب قاعدتك (لازم 20 صفقة أو أكتر + ربح بالنصين). الأفضل: /btc_off"))
+    except Exception as e:
+        reply(cid, f"₿ خطأ بالاختبار: {e}")
+    finally:
+        btc_bt["running"] = False
+
+
+def btc_fmt(p):
+    return f"{p:,.0f}"
+
+
+def btc_persist():
+    try:
+        journal_load()
+        s = btc["sig"]
+        b = journal["db"].setdefault("btc", {})
+        b["on"] = btc["on"]
+        b["open"] = None if not s else {
+            "sig": {k: (int(s[k]) if k == "dir" else float(s[k]))
+                    for k in ("dir", "entry", "sl", "sl0", "tp1", "tp", "risk")},
+            "be": btc["be"], "t0": str(btc["t0"]), "t_open": str(btc["t_open"])}
+        journal_save()
+    except Exception as e:
+        print(f"[btc] persist error: {e}", flush=True)
+
+
+def btc_restore():
+    try:
+        journal_load()
+        b = journal["db"].get("btc") or {}
+        if "on" in b:
+            btc["on"] = bool(b["on"])
+        o = b.get("open")
+        if o:
+            t_open = pd.Timestamp(o.get("t_open") or o["t0"])
+            if pd.Timestamp.now(tz="UTC") - t_open < pd.Timedelta(hours=BTC_MAXBARS):
+                btc.update(sig=o["sig"], be=o["be"], t0=pd.Timestamp(o["t0"]), t_open=t_open)
+    except Exception as e:
+        print(f"[btc] restore error: {e}", flush=True)
+    btc["loaded"] = True
+
+
+def btc_record(res, rv):
+    try:
+        b = journal["db"].setdefault("btc", {})
+        st = b.setdefault("st", {"tp": 0, "tr": 0, "sl": 0, "be": 0, "exp": 0, "R": 0.0})
+        st[res] = st.get(res, 0) + 1
+        st["R"] = round(st.get("R", 0.0) + rv, 2)
+    except Exception as e:
+        print(f"[btc] record error: {e}", flush=True)
+
+
+def btc_close(res, rv, text):
+    send(f"₿ {text}")
+    btc_record(res, rv)
+    btc.update(sig=None, be=False, t0=None, t_open=None, last_exit=time.time())
+    btc_persist()
+
+
+def btc_track():
+    s = btc["sig"]
+    if not s:
+        return
+    now = pd.Timestamp.now(tz="UTC")
+    m = btc_get(900, 300)
+    bars = m[m.index > btc["t0"]]
+    p = float(m["Close"].iloc[-1])
+    d = s["dir"]
+    for _, b in bars.iterrows():
+        hi, lo = float(b["High"]), float(b["Low"])
+        if (lo <= s["sl"]) if d == 1 else (hi >= s["sl"]):
+            if btc["be"]:
+                btc_close("be", 0.0, "⚪ صفقة البتكوين طلعت عالتعادل (الوقف عند الدخول).")
+            else:
+                btc_close("sl", -1.0, f"🛑 صفقة البتكوين ضربت الوقف عند {btc_fmt(s['sl'])}.")
+            return
+        if (hi >= s["tp"]) if d == 1 else (lo <= s["tp"]):
+            btc_close("tp", 2.0, f"🎯 صفقة البتكوين حققت الهدف النهائي {btc_fmt(s['tp'])}! ربح 2R ✅")
+            return
+        if not btc["be"] and ((hi >= s["tp1"]) if d == 1 else (lo <= s["tp1"])):
+            btc["be"], s["sl"] = True, s["entry"]
+            btc_persist()
+            send(f"₿ 🔔 البتكوين وصل الهدف 1 ({btc_fmt(s['tp1'])}). انقل الوقف للدخول {btc_fmt(s['entry'])}.")
+    if now - btc["t_open"] > pd.Timedelta(hours=BTC_MAXBARS):
+        rv = round((p - s["entry"]) * d / s["risk"], 2)
+        btc_close("exp", rv, f"⌛ انتهت مدة صفقة البتكوين (48 ساعة). السعر {btc_fmt(p)} ({rv:+.1f}R). سكّرها إذا لسا فاتحها.")
+        return
+    if not bars.empty:
+        btc["t0"] = bars.index[-1]               # الشموع اللي انفحصت ما منرجع نفحصها
+
+
+def btc_signal_text(s):
+    d = s["dir"]
+    side = "شراء 🟢" if d == 1 else "بيع 🔴"
+    return (f"₿ توصية بتكوين جديدة — {side}\n"
+            f"الدخول: {btc_fmt(s['entry'])}\n"
+            f"الوقف: {btc_fmt(s['sl'])} ({btc_fmt(s['risk'])} $)\n"
+            f"الهدف 1: {btc_fmt(s['tp1'])} (بعده انقل الوقف للدخول)\n"
+            f"الهدف 2: {btc_fmt(s['tp'])}\n"
+            f"السبب: ترند {'صاعد' if d == 1 else 'هابط'} على H4 + رجوع لـEMA21 على الساعة + كسر "
+            f"{'قمة' if d == 1 else 'قاع'} الشمعة اللي قبلها\n"
+            f"المدة: لحد 48 ساعة | السعر من {btc['src'] or 'Coinbase'} (منصتك ممكن تفرق شوي)\n"
+            "⚠️ البتكوين متقلب كتير: حجم صغير ورافعة قليلة.\n"
+            "لإيقاف توصيات البتكوين: /btc_off")
+
+
+def btc_step():
+    if not btc["loaded"]:
+        btc_restore()
+    if not btc["on"]:
+        return
+    btc_track()
+    if btc["sig"] or time.time() - btc["last_exit"] < BTC_COOL:
+        return
+    h1 = btc_get(3600, 1200, ttl=240)
+    if h1.empty or h1.index[-1] == btc["last_bar"]:
+        return                                           # منحلل بس لما تسكر شمعة ساعة جديدة
+    btc["last_bar"] = h1.index[-1]
+    X = btc_prep(h1)
+    s = btc_eval(X, len(X["c"]) - 1)
+    if not s:
+        return
+    now = pd.Timestamp.now(tz="UTC")
+    btc.update(sig=s, be=False, t0=now, t_open=now)
+    send(btc_signal_text(s))
+    btc_persist()
+
+
+def btc_loop():
+    time.sleep(30)
+    while True:
+        try:
+            btc_step()
+        except Exception as e:
+            print(f"[btc] error: {e}", flush=True)
+        time.sleep(CHECK_EVERY)
+
+
+def btc_status():
+    L = [f"₿ توصيات البتكوين: {'شغالة ✅' if btc['on'] else 'متوقفة ⏸️'}"]
+    try:
+        h1 = btc_get(3600, 1200, ttl=240)
+        X = btc_prep(h1)
+        t = {1: "صاعد 📈", -1: "هابط 📉", 0: "ما في ترند واضح ↔️"}[int(X["t4"][-1])]
+        L.append(f"السعر: {btc_fmt(X['c'][-1])} | ترند H4: {t}")
+    except Exception as e:
+        L.append(f"ما قدرت جيب السعر: {e}")
+    s = btc["sig"]
+    L.append(f"صفقة مفتوحة: {'شراء' if s['dir'] == 1 else 'بيع'} من {btc_fmt(s['entry'])} | الوقف {btc_fmt(s['sl'])}"
+             f" | الهدف {btc_fmt(s['tp'])}" if s else "لا صفقة مفتوحة")
+    st = (journal["db"].get("btc") or {}).get("st")
+    if st:
+        n = sum(st.get(k, 0) for k in ("tp", "tr", "sl", "be", "exp"))
+        if n:
+            L.append(f"النتائج: {n} صفقة | 🎯{st['tp']} 🛑{st['sl']} ⚪{st['be']} ⌛{st['exp']} | المجموع {st['R']:+.1f}R")
+    L.append("/btc_on تشغيل | /btc_off إيقاف | /btcbt اختبار على سنة")
+    return "\n".join(L)
+
+
 def loop():
     while True:
         try:
@@ -3833,6 +4157,27 @@ def commands():
                     reply(cid, fmt(rr, full=True) + (
                         f"\n\n📰⚠️ انتبه: خبر قوي قريب ({nb['title']} {news_local(nb['t']):%H:%M}). "
                         "الأفضل عدم الدخول الآن." if nb else ""))
+                elif text.startswith("/btc_on"):
+                    btc["on"] = True
+                    btc["last_bar"] = None
+                    btc_persist()
+                    reply(cid, "₿ توصيات البتكوين شغالة ✅ (24/7 حتى بالويكند). البوت بيفحص كل ما تسكر شمعة ساعة.\n"
+                               "لإيقافها: /btc_off | للاختبار على سنة: /btcbt")
+                elif text.startswith("/btc_off"):
+                    had = btc["sig"] is not None
+                    btc.update(on=False, sig=None, be=False, t0=None, t_open=None)
+                    btc_persist()
+                    reply(cid, "₿ توصيات البتكوين متوقفة ⏸️. توصيات الذهب ما تأثرت."
+                               + ("\n(وقفت كمان متابعة صفقة البتكوين المفتوحة، تابعها بنفسك.)" if had else "")
+                               + "\nلترجعها: /btc_on")
+                elif text.startswith("/btcbt"):
+                    if btc_bt["running"]:
+                        reply(cid, "اختبار البتكوين شغال، انتظر النتيجة.")
+                    else:
+                        btc_bt["running"] = True
+                        threading.Thread(target=run_btc_bt, args=(cid,), daemon=True).start()
+                elif text.startswith("/btc"):
+                    reply(cid, btc_status())
                 elif text.startswith("/allday_on"):
                     allday["on"] = True
                     reply(cid, "🌍 التوصيات على مدار الساعة (ما عدا توقف السوق اليومي 23:00-00:00 تقريباً).\n"
@@ -3877,6 +4222,7 @@ def commands():
                     else:
                         journal_load()
                         db["scalp_open"] = journal["db"].get("scalp_open") or db.get("scalp_open")
+                        db["btc"] = journal["db"].get("btc") or db.get("btc")
                         journal["db"], journal["loaded"] = db, True
                         journal_save()
                         reply(cid, "✅ رجّعت السجل القديم.\n\n" + stats_text())
@@ -3884,7 +4230,8 @@ def commands():
                     journal_load()
                     journal["db"] = {"k": {k: zk() for k in KINDS}, "last": [],
                                      "scalp_open": journal["db"].get("scalp_open"),
-                                     "wk_sent": journal["db"].get("wk_sent")}
+                                     "wk_sent": journal["db"].get("wk_sent"),
+                                     "btc": {"on": btc["on"], "open": (journal["db"].get("btc") or {}).get("open")}}
                     week_base()
                     journal_save()
                     reply(cid, "🧹 تم تصفير السجل.")
@@ -4104,6 +4451,7 @@ def commands():
                          f" | SL {s['sl']:.2f} | TP {s['tp']:.2f}") if s else "\nلا صفقة نشطة"
                     reply(cid, f"التلقائي: {'شغال' if auto['on'] else 'متوقف'}\n"
                                f"السكالب: {'شغال ⚡' if scalp['on'] else 'متوقف'}\n"
+                               f"البتكوين ₿: {'شغال' if btc['on'] else 'متوقف'}\n"
                                f"السريعة: {'شغالة ⚡ (شروط أشد)' if fast_mode['on'] else 'متوقفة'}\n"
                                f"ICT: {'شغال 🎯' if ict_mode['on'] else 'متوقف'}\n"
                                f"فلتر الوقت الميت: {'شغال 🔒' if timef['on'] else 'متوقف'}\n"
@@ -4127,7 +4475,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
@@ -4165,6 +4513,7 @@ try:
 except Exception as e:
     print(f"[week] {e}", flush=True)
 threading.Thread(target=loop, daemon=True).start()
+threading.Thread(target=btc_loop, daemon=True).start()
 threading.Thread(target=commands, daemon=True).start()
 threading.Thread(target=keepalive, daemon=True).start()
 
