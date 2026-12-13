@@ -802,12 +802,15 @@ def camarilla(h1):
     if h1 is None or len(h1) < 30:
         return None
     days = pd.Series(session_day(h1.index), index=h1.index)
-    keys = sorted(set(days))
-    if len(keys) < 2:
+    cur = days.iloc[-1]
+    cnt = days.value_counts()
+    # جلسات كاملة بس: منتجاهل شموع الويكند الشاردة (سبت/أحد) والجلسات القصيرة (أقل من 10 شموع)
+    keys = sorted(k for k in cnt.index if k != cur and k.weekday() < 5 and cnt[k] >= 10)
+    if not keys:
         return None
-    prev = h1[days == keys[-2]]
+    prev = h1[days == keys[-1]]
     H, L, C = float(prev["High"].max()), float(prev["Low"].min()), float(prev["Close"].iloc[-1])
-    return cam_levels(H, L, C, keys[-1])
+    return cam_levels(H, L, C, cur)
 
 
 def cam_levels(H, L, C, day=None):
