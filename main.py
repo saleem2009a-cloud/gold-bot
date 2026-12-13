@@ -819,9 +819,10 @@ def _swings(df, k=3):
     h, l = df["High"].values, df["Low"].values
     hi, lo = [], []
     for i in range(k, len(df) - k):
-        if h[i] == h[i - k:i + k + 1].max():
+        wh, wl = h[i - k:i + k + 1], l[i - k:i + k + 1]
+        if h[i] == wh.max() and (wh == h[i]).sum() == 1:
             hi.append((i, float(h[i])))
-        if l[i] == l[i - k:i + k + 1].min():
+        if l[i] == wl.min() and (wl == l[i]).sum() == 1:
             lo.append((i, float(l[i])))
     return hi, lo
 
@@ -844,14 +845,14 @@ def sr_levels(h1, price):
     h1 = h1.tail(24 * 25)
     h4 = h1.resample("4h").agg(OHLC).dropna()
     a = float(atr(h1).iloc[-1])
-    tol = max(1.0, 0.35 * a)
+    tol = max(2.0, 0.6 * a)                      # المستويات الأقرب من هيك منعتبرها مستوى واحد
     pts = []
     for df, w in ((h1.tail(24 * 7), 1.0), (h4, 2.0)):
         hi, lo = _swings(df, 3)
         pts += [(p, w) for _, p in hi + lo]
     lv = _cluster(pts, tol)
-    sup = sorted([x for x in lv if x["p"] < price - 0.2 * tol], key=lambda x: -x["p"])[:3]
-    res = sorted([x for x in lv if x["p"] > price + 0.2 * tol], key=lambda x: x["p"])[:3]
+    sup = sorted([x for x in lv if x["p"] < price - 0.3 * tol], key=lambda x: -x["p"])[:3]
+    res = sorted([x for x in lv if x["p"] > price + 0.3 * tol], key=lambda x: x["p"])[:3]
     return sup, res, tol
 
 
@@ -906,7 +907,15 @@ def liquidity(h1, price, tol):
     return above, below
 
 
+def sr_clean(h1):
+    """منشيل شموع الويكند والشموع المسطّحة (سعر واحد بلا حركة) لأنها بتعمل قمم وقيعان وهمية"""
+    sd = pd.Series(session_day(h1.index), index=h1.index)
+    ok = (h1["High"] > h1["Low"]) & sd.map(lambda d: d.weekday() < 5).values
+    return h1[ok.values]
+
+
 def sr_text(h1, price):
+    h1 = sr_clean(h1)
     sup, res, tol = sr_levels(h1, price)
     stars = lambda x: "⭐" * min(3, max(1, int(x["w"] // 2) + 1))
     L = [f"🧱 الدعوم والمقاومات والسيولة | السعر الآن {price:.2f}", "", "🔴 المقاومات (فوق السعر):"]
