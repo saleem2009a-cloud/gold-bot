@@ -3135,7 +3135,37 @@ VIEW_CMDS = ("/start", "/id", "/price", "/tawsiya", "/levels", "/cam", "/time", 
 asked = set()                                    # الغرباء اللي انبعت عنهم إشعار للمالك
 
 
+# ---------------- فترة الأعياد (سيولة ضعيفة) ----------------
+# من 23 ديسمبر لحد 4 يناير: التوصيات ما بتتغير، بس كل توصية بيجي معها تنبيه، وفي تذكير مرة باليوم.
+HOLI_NOTE = ("⚠️ فترة أعياد (23 ديسمبر ← 4 يناير): السيولة ضعيفة، والسعر ممكن يكون عرضي "
+             "أو يعمل قفزات مفاجئة مع سبريد عالي. خفّف الحجم.")
+
+
+def holiday(now=None):
+    d = (now or pd.Timestamp.now(tz="Europe/Berlin")).tz_convert("Europe/Berlin")
+    return (d.month == 12 and d.day >= 23) or (d.month == 1 and d.day <= 4)
+
+
+def holiday_loop():
+    time.sleep(60)
+    while True:
+        try:
+            now = pd.Timestamp.now(tz="Europe/Berlin")
+            if holiday(now) and now.hour >= 8 and now.weekday() < 5:
+                journal_load()
+                day = str(now.date())
+                if journal["db"].get("holi_day") != day:
+                    journal["db"]["holi_day"] = day
+                    journal_save()
+                    send("🎄 تذكير: " + HOLI_NOTE)
+        except Exception as e:
+            print(f"[holiday] {e}", flush=True)
+        time.sleep(600)
+
+
 def send(text):
+    if holiday() and "الدخول:" in str(text):
+        text = f"{text}\n{HOLI_NOTE}"
     if not TOKEN or not CHAT:
         print(text, flush=True)
         return
@@ -4769,6 +4799,7 @@ threading.Thread(target=loop, daemon=True).start()
 threading.Thread(target=btc_loop, daemon=True).start()
 threading.Thread(target=commands, daemon=True).start()
 threading.Thread(target=keepalive, daemon=True).start()
+threading.Thread(target=holiday_loop, daemon=True).start()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", "10000")))
