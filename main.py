@@ -813,6 +813,117 @@ def camarilla(h1):
     return cam_levels(H, L, C, cur)
 
 
+# ---------------- الدعوم والمقاومات والسيولة (/sr) ----------------
+def _swings(df, k=3):
+    """قمم وقيعان (فراكتل): الشمعة أعلى/أوطى من k شموع قبلها وبعدها"""
+    h, l = df["High"].values, df["Low"].values
+    hi, lo = [], []
+    for i in range(k, len(df) - k):
+        if h[i] == h[i - k:i + k + 1].max():
+            hi.append((i, float(h[i])))
+        if l[i] == l[i - k:i + k + 1].min():
+            lo.append((i, float(l[i])))
+    return hi, lo
+
+
+def _cluster(pts, tol):
+    """بيجمع المستويات القريبة من بعض بمستوى واحد ومنعدّ كم مرة انلمس"""
+    out = []
+    for p, w in sorted(pts):
+        if out and p - out[-1]["p"] <= tol:
+            c = out[-1]
+            c["p"] = (c["p"] * c["w"] + p * w) / (c["w"] + w)
+            c["w"] += w
+            c["n"] += 1
+        else:
+            out.append({"p": p, "w": w, "n": 1})
+    return out
+
+
+def sr_levels(h1, price):
+    h1 = h1.tail(24 * 25)
+    h4 = h1.resample("4h").agg(OHLC).dropna()
+    a = float(atr(h1).iloc[-1])
+    tol = max(1.0, 0.35 * a)
+    pts = []
+    for df, w in ((h1.tail(24 * 7), 1.0), (h4, 2.0)):
+        hi, lo = _swings(df, 3)
+        pts += [(p, w) for _, p in hi + lo]
+    lv = _cluster(pts, tol)
+    sup = sorted([x for x in lv if x["p"] < price - 0.2 * tol], key=lambda x: -x["p"])[:3]
+    res = sorted([x for x in lv if x["p"] > price + 0.2 * tol], key=lambda x: x["p"])[:3]
+    return sup, res, tol
+
+
+def liquidity(h1, price, tol):
+    """أماكن السيولة: قمم/قيعان بارزة ما انضربت لسا، قمم وقيعان متساوية، امبارح، الأسبوع الماضي، آسيا"""
+    L = []
+    days = pd.Series(session_day(h1.index), index=h1.index)
+    cnt = days.value_counts()
+    cur = days.iloc[-1]
+    full = sorted(k for k in cnt.index if k != cur and k.weekday() < 5 and cnt[k] >= 10)
+    after = lambda t: h1[h1.index > t]
+    if full:
+        y = h1[days == full[-1]]
+        L.append(("قمة امبارح", float(y["High"].max()), y["High"].idxmax()))
+        L.append(("قاع امبارح", float(y["Low"].min()), y["Low"].idxmin()))
+    wk = h1.index.tz_convert("America/New_York")
+    wk_id = pd.Series([(t + pd.Timedelta(hours=7)).isocalendar()[:2] for t in wk], index=h1.index)
+    weeks = sorted(set(wk_id))
+    if len(weeks) >= 2:
+        w = h1[wk_id == weeks[-2]] if wk_id.iloc[-1] == weeks[-1] else h1[wk_id == weeks[-1]]
+        L.append(("قمة الأسبوع الماضي", float(w["High"].max()), w["High"].idxmax()))
+        L.append(("قاع الأسبوع الماضي", float(w["Low"].min()), w["Low"].idxmin()))
+    # جلسة آسيا اليوم (01:00-09:00 ألمانيا)
+    bl = h1.index.tz_convert("Europe/Berlin")
+    today = bl[-1].date()
+    asia = h1[(bl.date == today) & (bl.hour >= 1) & (bl.hour < 9)]
+    if len(asia) >= 3 and bl[-1].hour >= 9:
+        L.append(("قمة آسيا", float(asia["High"].max()), asia["High"].idxmax()))
+        L.append(("قاع آسيا", float(asia["Low"].min()), asia["Low"].idxmin()))
+    # قمم/قيعان متساوية (Equal Highs/Lows) على الساعة بآخر 5 أيام
+    hi, lo = _swings(h1.tail(24 * 5), 2)
+    base = h1.tail(24 * 5).index
+    for pts, nm_ in ((hi, "قمم متساوية"), (lo, "قيعان متساوية")):
+        for j in range(len(pts)):
+            for k in range(j + 1, len(pts)):
+                if abs(pts[j][1] - pts[k][1]) <= 0.25 * tol and pts[k][0] - pts[j][0] >= 3:
+                    p = max(pts[j][1], pts[k][1]) if nm_ == "قمم متساوية" else min(pts[j][1], pts[k][1])
+                    L.append((nm_, p, base[pts[k][0]]))
+    out, seen = [], []
+    for name, p, t in L:
+        rest = after(t)
+        if name.startswith("قم"):
+            swept = (not rest.empty) and float(rest["High"].max()) > p
+        else:
+            swept = (not rest.empty) and float(rest["Low"].min()) < p
+        if swept or any(abs(p - q) <= 0.3 * tol for q in seen):
+            continue
+        seen.append(p)
+        out.append((name, p))
+    above = sorted([x for x in out if x[1] > price], key=lambda x: x[1])[:4]
+    below = sorted([x for x in out if x[1] < price], key=lambda x: -x[1])[:4]
+    return above, below
+
+
+def sr_text(h1, price):
+    sup, res, tol = sr_levels(h1, price)
+    stars = lambda x: "⭐" * min(3, max(1, int(x["w"] // 2) + 1))
+    L = [f"🧱 الدعوم والمقاومات والسيولة | السعر الآن {price:.2f}", "", "🔴 المقاومات (فوق السعر):"]
+    L += [f"   {x['p']:.2f}  {stars(x)} (انلمست {x['n']} مرة)" for x in res] or ["   ما في مقاومة واضحة قريبة"]
+    L += ["", "🟢 الدعوم (تحت السعر):"]
+    L += [f"   {x['p']:.2f}  {stars(x)} (انلمست {x['n']} مرة)" for x in sup] or ["   ما في دعم واضح قريب"]
+    above, below = liquidity(h1, price, tol)
+    L += ["", "💧 السيولة فوق السعر (وقف البائعين — السعر ممكن يطلع يسحبها):"]
+    L += [f"   {p:.2f}  {n}" for n, p in above] or ["   ما في سيولة واضحة ما انسحبت"]
+    L += ["", "💧 السيولة تحت السعر (وقف المشترين — السعر ممكن ينزل يسحبها):"]
+    L += [f"   {p:.2f}  {n}" for n, p in below] or ["   ما في سيولة واضحة ما انسحبت"]
+    L += ["", "⭐ = قوة المستوى (أكتر = أقوى). السيولة المعروضة بس اللي لسا ما انضربت.",
+          "💡 كتير مرات السعر بيسحب السيولة الأقرب وبعدين بيرجع. لا تحط وقفك بالضبط عندها.",
+          "(معلومات للمتابعة، مو توصية)"]
+    return "\n".join(L)
+
+
 def cam_levels(H, L, C, day=None):
     rg = H - L
     if rg <= 0:
@@ -3130,7 +3241,7 @@ def news_text():
 EXTRA_BASE = ["1829888080", "6195368272"]        # حكيم، خالد الصالح
 EXTRA = list(dict.fromkeys(EXTRA_BASE + [x.strip() for x in os.getenv("EXTRA_CHATS", "").split(",") if x.strip()]))
 # الأوامر المسموحة للإضافيين (قراءة بس، ما بيقدروا يغيروا إعدادات البوت)
-VIEW_CMDS = ("/start", "/id", "/price", "/tawsiya", "/levels", "/cam", "/time", "/bos", "/ict",
+VIEW_CMDS = ("/sr", "/start", "/id", "/price", "/tawsiya", "/levels", "/cam", "/time", "/bos", "/ict",
              "/news", "/stats", "/week", "/status")
 asked = set()                                    # الغرباء اللي انبعت عنهم إشعار للمالك
 
@@ -4686,6 +4797,9 @@ def commands():
                 elif text.startswith("/cam_off"):
                     cam["on"] = False
                     reply(cid, "⏸️ تنبيهات كامارلا متوقفة (الأمر /cam لسا شغال).")
+                elif text.startswith("/sr") or text.strip() in ("دعم", "مقاومة", "سيولة", "الدعم", "المقاومة", "السيولة"):
+                    rr = analyze()
+                    reply(cid, sr_text(snap["h1"], rr["price"]))
                 elif text.startswith("/cam"):
                     rr = analyze()
                     lv = camarilla(snap.get("h1"))
@@ -4758,7 +4872,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
