@@ -3689,7 +3689,7 @@ def btc_coinbase(gran, n):
 
 def btc_yahoo(gran, n):
     import yfinance as yf
-    interval, period = ("1h", "720d" if n > 1400 else "60d") if gran == 3600 else ("15m", "5d")
+    interval, period = ("1h", "720d" if n > 1400 else "60d") if gran == 3600 else ("15m", "60d")
     df = yf.download("BTC-USD", interval=interval, period=period, progress=False,
                      auto_adjust=True, timeout=20)
     if isinstance(df.columns, pd.MultiIndex):
@@ -3950,6 +3950,10 @@ def btc_loop():
             btc_step()
         except Exception as e:
             print(f"[btc] error: {e}", flush=True)
+        try:
+            bf_step()
+        except Exception as e:
+            print(f"[btcf] error: {e}", flush=True)
         time.sleep(CHECK_EVERY)
 
 
@@ -3971,6 +3975,230 @@ def btc_status():
         if n:
             L.append(f"النتائج: {n} صفقة | 🎯{st['tp']} 🛑{st['sl']} ⚪{st['be']} ⌛{st['exp']} | المجموع {st['R']:+.1f}R")
     L.append("/btc_on تشغيل | /btc_off إيقاف | /btcbt اختبار على سنة")
+    return "\n".join(L)
+
+
+# ===================== البتكوين السريع ⚡₿ (M15) =====================
+# ترند على شموع الساعة + دخول على ربع الساعة بعد رجوع لـEMA20 + كسر قمة/قاع الشمعة اللي قبلها.
+# أهداف أقرب (1R ثم 1.5R) ومدة قصيرة (لحد 6 ساعات). متوقف افتراضياً لحد ما ينجح /btcfbt.
+BF_MAXBARS = 24                                     # 24 شمعة M15 = 6 ساعات
+BF_COOL = 3600                                      # ساعة راحة بعد كل صفقة
+BF_TP = 1.5
+BF_DAYS = int(os.getenv("BTCF_DAYS", "180"))
+bf = {"on": os.getenv("BTCF_ON", "0") == "1", "sig": None, "be": False, "t0": None, "t_open": None,
+      "last_bar": None, "last_exit": 0, "loaded": False}
+bf_bt = {"running": False}
+
+
+def bf_prep(m15):
+    c = m15["Close"]
+    h1 = m15.resample("1h").agg(OHLC).dropna()
+    c1 = h1["Close"]
+    e21_1, e50_1 = ema(c1, 21), ema(c1, 50)
+    t1 = pd.Series(np.where((c1 > e50_1) & (e21_1 > e50_1), 1,
+                            np.where((c1 < e50_1) & (e21_1 < e50_1), -1, 0)), index=h1.index)
+    t1 = t1.shift(1).reindex(m15.index, method="ffill").fillna(0)   # بس شموع الساعة المسكّرة
+    return {"o": m15["Open"].values, "h": m15["High"].values, "l": m15["Low"].values, "c": c.values,
+            "e20": ema(c, 20).values, "e50": ema(c, 50).values,
+            "a": atr(m15).values, "rsi": rsi(c).values, "t1": t1.values, "idx": m15.index}
+
+
+def bf_eval(X, i):
+    if i < 300:
+        return None
+    o, h, l, c, a = X["o"], X["h"], X["l"], X["c"], X["a"][i]
+    e20, r = X["e20"][i], X["rsi"][i]
+    for d in (1, -1):
+        if X["t1"][i] != d or (e20 - X["e50"][i]) * d <= 0:
+            continue
+        if d == 1:
+            touch = l[i - 3:i + 1].min() <= e20 + 0.25 * a
+            trig = c[i] > e20 and c[i] > o[i] and c[i] > h[i - 1] and 45 <= r <= 72
+            stop = l[i - 4:i + 1].min() - 0.3 * a
+        else:
+            touch = h[i - 3:i + 1].max() >= e20 - 0.25 * a
+            trig = c[i] < e20 and c[i] < o[i] and c[i] < l[i - 1] and 28 <= r <= 55
+            stop = h[i - 4:i + 1].max() + 0.3 * a
+        if not (touch and trig):
+            continue
+        entry = c[i]
+        risk = max(abs(entry - stop), 0.8 * a)
+        if risk > 3 * a:
+            return None
+        return {"dir": d, "entry": entry, "sl": entry - d * risk, "sl0": entry - d * risk,
+                "tp1": entry + d * risk, "tp": entry + BF_TP * d * risk, "risk": risk,
+                "t": str(X["idx"][i]), "rsi": r}
+    return None
+
+
+def bf_sim(X, i, s):
+    d, sl, be = s["dir"], s["sl"], False
+    cost = BTC_COST * s["entry"] / s["risk"]
+    n = len(X["c"])
+    for j in range(i + 1, min(i + 1 + BF_MAXBARS, n)):
+        hi, lo = X["h"][j], X["l"][j]
+        if (lo <= sl) if d == 1 else (hi >= sl):
+            return j, (0.0 if be else -1.0) - cost
+        if (hi >= s["tp"]) if d == 1 else (lo <= s["tp"]):
+            return j, BF_TP - cost
+        if not be and ((hi >= s["tp1"]) if d == 1 else (lo <= s["tp1"])):
+            be, sl = True, s["entry"]
+    j = min(i + BF_MAXBARS, n - 1)
+    return j, (X["c"][j] - s["entry"]) * d / s["risk"] - cost
+
+
+def run_bf_bt(cid):
+    try:
+        reply(cid, f"⏳ اختبار البتكوين السريع ⚡ على آخر {BF_DAYS} يوم (شموع 15 دقيقة)... ممكن ياخد 2-3 دقايق.")
+        m15 = btc_get(900, 96 * BF_DAYS)
+        X = bf_prep(m15)
+        R, i, n, cool = [], 300, len(X["c"]), 0
+        while i < n - 1:
+            s = bf_eval(X, i) if i >= cool else None
+            if s:
+                j, r_ = bf_sim(X, i, s)
+                R.append((i, r_))
+                i, cool = j + 1, j + 1 + 4
+                continue
+            i += 1
+        if not R:
+            reply(cid, "⚡₿ ما طلعت ولا صفقة بالاختبار.")
+            return
+        mid = 300 + (n - 300) // 2
+        a_ = [r for k, r in R if k < mid]
+        b_ = [r for k, r in R if k >= mid]
+        win = sum(1 for _, r in R if r > 0)
+        tot = sum(r for _, r in R)
+        ok = len(R) >= 20 and sum(a_) > 0 and sum(b_) > 0
+        reply(cid, f"⚡₿ نتيجة اختبار البتكوين السريع ({m15.index[0]:%Y-%m-%d} ← {m15.index[-1]:%Y-%m-%d}، {btc['src']})\n"
+                   f"الصفقات: {len(R)} (≈ {len(R) / max(1, (m15.index[-1] - m15.index[0]).days) * 7:.1f} بالأسبوع)"
+                   f" | الرابحة: {win} ({100 * win / len(R):.0f}%)\n"
+                   f"المجموع: {tot:+.1f}R | المتوسط: {tot / len(R):+.2f}R (بعد السبريد)\n"
+                   f"النص الأول: {len(a_)} صفقة {sum(a_):+.1f}R\n"
+                   f"النص التاني: {len(b_)} صفقة {sum(b_):+.1f}R\n\n"
+                   + ("✅ ناجح حسب قاعدتك (20 صفقة أو أكتر + ربح بالنصين). شغّله: /btcf_on"
+                      if ok else "❌ ما نجح حسب قاعدتك. منخليه متوقف بلا تعديل."))
+    except Exception as e:
+        reply(cid, f"⚡₿ خطأ بالاختبار: {e}")
+    finally:
+        bf_bt["running"] = False
+
+
+def bf_persist():
+    try:
+        journal_load()
+        s = bf["sig"]
+        b = journal["db"].setdefault("btcf", {})
+        b["on"] = bf["on"]
+        b["open"] = None if not s else {
+            "sig": {k: (int(s[k]) if k == "dir" else float(s[k]))
+                    for k in ("dir", "entry", "sl", "sl0", "tp1", "tp", "risk")},
+            "be": bf["be"], "t0": str(bf["t0"]), "t_open": str(bf["t_open"])}
+        journal_save()
+    except Exception as e:
+        print(f"[btcf] persist error: {e}", flush=True)
+
+
+def bf_restore():
+    try:
+        journal_load()
+        b = journal["db"].get("btcf") or {}
+        if "on" in b:
+            bf["on"] = bool(b["on"])
+        o = b.get("open")
+        if o:
+            t_open = pd.Timestamp(o.get("t_open") or o["t0"])
+            if pd.Timestamp.now(tz="UTC") - t_open < pd.Timedelta(minutes=15 * BF_MAXBARS):
+                bf.update(sig=o["sig"], be=o["be"], t0=pd.Timestamp(o["t0"]), t_open=t_open)
+    except Exception as e:
+        print(f"[btcf] restore error: {e}", flush=True)
+    bf["loaded"] = True
+
+
+def bf_close(res, rv, text):
+    send(f"⚡₿ {text}")
+    try:
+        b = journal["db"].setdefault("btcf", {})
+        st = b.setdefault("st", {"tp": 0, "sl": 0, "be": 0, "exp": 0, "R": 0.0})
+        st[res] = st.get(res, 0) + 1
+        st["R"] = round(st.get("R", 0.0) + rv, 2)
+    except Exception as e:
+        print(f"[btcf] record error: {e}", flush=True)
+    bf.update(sig=None, be=False, t0=None, t_open=None, last_exit=time.time())
+    bf_persist()
+
+
+def bf_track(m):
+    s = bf["sig"]
+    if not s:
+        return
+    bars = m[m.index > bf["t0"]]
+    p = float(m["Close"].iloc[-1])
+    d = s["dir"]
+    for _, b in bars.iterrows():
+        hi, lo = float(b["High"]), float(b["Low"])
+        if (lo <= s["sl"]) if d == 1 else (hi >= s["sl"]):
+            if bf["be"]:
+                bf_close("be", 0.0, "⚪ صفقة البتكوين السريعة طلعت عالتعادل.")
+            else:
+                bf_close("sl", -1.0, f"🛑 صفقة البتكوين السريعة ضربت الوقف عند {btc_fmt(s['sl'])}.")
+            return
+        if (hi >= s["tp"]) if d == 1 else (lo <= s["tp"]):
+            bf_close("tp", BF_TP, f"🎯 صفقة البتكوين السريعة حققت الهدف {btc_fmt(s['tp'])}! ربح {BF_TP}R ✅")
+            return
+        if not bf["be"] and ((hi >= s["tp1"]) if d == 1 else (lo <= s["tp1"])):
+            bf["be"], s["sl"] = True, s["entry"]
+            bf_persist()
+            send(f"⚡₿ 🔔 البتكوين السريع وصل الهدف 1 ({btc_fmt(s['tp1'])}). انقل الوقف للدخول {btc_fmt(s['entry'])}.")
+    if pd.Timestamp.now(tz="UTC") - bf["t_open"] > pd.Timedelta(minutes=15 * BF_MAXBARS):
+        rv = round((p - s["entry"]) * d / s["risk"], 2)
+        bf_close("exp", rv, f"⌛ انتهت مدة صفقة البتكوين السريعة (6 ساعات). السعر {btc_fmt(p)} ({rv:+.1f}R). سكّرها إذا لسا فاتحها.")
+        return
+    if not bars.empty:
+        bf["t0"] = bars.index[-1]
+
+
+def bf_step():
+    if not bf["loaded"]:
+        bf_restore()
+    if not bf["on"]:
+        return
+    m15 = btc_get(900, 900, ttl=100)
+    bf_track(m15)
+    if bf["sig"] or time.time() - bf["last_exit"] < BF_COOL:
+        return
+    if m15.empty or m15.index[-1] == bf["last_bar"]:
+        return
+    bf["last_bar"] = m15.index[-1]
+    X = bf_prep(m15)
+    s = bf_eval(X, len(X["c"]) - 1)
+    if not s:
+        return
+    now = pd.Timestamp.now(tz="UTC")
+    bf.update(sig=s, be=False, t0=m15.index[-1], t_open=now)
+    d = s["dir"]
+    send(f"⚡₿ توصية بتكوين سريعة — {'شراء 🟢' if d == 1 else 'بيع 🔴'}\n"
+         f"الدخول: {btc_fmt(s['entry'])}\n"
+         f"الوقف: {btc_fmt(s['sl'])} ({btc_fmt(s['risk'])} $)\n"
+         f"الهدف 1: {btc_fmt(s['tp1'])} (بعده انقل الوقف للدخول)\n"
+         f"الهدف 2: {btc_fmt(s['tp'])}\n"
+         f"السبب: ترند {'صاعد' if d == 1 else 'هابط'} على الساعة + رجوع لـEMA20 على 15 دقيقة + كسر "
+         f"{'قمة' if d == 1 else 'قاع'} الشمعة اللي قبلها\n"
+         "المدة: لحد 6 ساعات | ⚠️ حجم صغير.\nلإيقافها: /btcf_off")
+    bf_persist()
+
+
+def bf_status():
+    L = [f"⚡₿ البتكوين السريع (M15): {'شغال ✅' if bf['on'] else 'متوقف ⏸️'}"]
+    s = bf["sig"]
+    L.append(f"صفقة مفتوحة: {'شراء' if s['dir'] == 1 else 'بيع'} من {btc_fmt(s['entry'])} | الوقف {btc_fmt(s['sl'])}"
+             f" | الهدف {btc_fmt(s['tp'])}" if s else "لا صفقة مفتوحة")
+    st = (journal["db"].get("btcf") or {}).get("st")
+    if st:
+        n = sum(st.get(k, 0) for k in ("tp", "sl", "be", "exp"))
+        if n:
+            L.append(f"النتائج: {n} صفقة | 🎯{st['tp']} 🛑{st['sl']} ⚪{st['be']} ⌛{st['exp']} | المجموع {st['R']:+.1f}R")
+    L.append("/btcf_on تشغيل | /btcf_off إيقاف | /btcfbt اختبار")
     return "\n".join(L)
 
 
@@ -4157,6 +4385,28 @@ def commands():
                     reply(cid, fmt(rr, full=True) + (
                         f"\n\n📰⚠️ انتبه: خبر قوي قريب ({nb['title']} {news_local(nb['t']):%H:%M}). "
                         "الأفضل عدم الدخول الآن." if nb else ""))
+                elif text.startswith("/btcf_on"):
+                    if not bf["loaded"]:
+                        bf_restore()
+                    bf["on"], bf["last_bar"] = True, None
+                    bf_persist()
+                    reply(cid, "⚡₿ البتكوين السريع (M15) شغال ✅. بيفحص كل ما تسكر شمعة 15 دقيقة.\nلإيقافه: /btcf_off")
+                elif text.startswith("/btcf_off"):
+                    had = bf["sig"] is not None
+                    bf.update(on=False, sig=None, be=False, t0=None, t_open=None)
+                    bf_persist()
+                    reply(cid, "⚡₿ البتكوين السريع متوقف ⏸️."
+                               + ("\n(وقفت متابعة الصفقة المفتوحة، تابعها بنفسك.)" if had else ""))
+                elif text.startswith("/btcfbt"):
+                    if bf_bt["running"]:
+                        reply(cid, "اختبار البتكوين السريع شغال، انتظر النتيجة.")
+                    else:
+                        bf_bt["running"] = True
+                        threading.Thread(target=run_bf_bt, args=(cid,), daemon=True).start()
+                elif text.startswith("/btcf"):
+                    if not bf["loaded"]:
+                        bf_restore()
+                    reply(cid, bf_status())
                 elif text.startswith("/btc_on"):
                     btc["on"] = True
                     btc["last_bar"] = None
@@ -4475,7 +4725,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
