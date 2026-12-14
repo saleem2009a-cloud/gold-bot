@@ -146,6 +146,18 @@ def td_raw(interval, period):
 
 
 def get_raw(interval, period):
+    df = _get_raw_src(interval, period)
+    if interval == "1d" and len(df) > 2:
+        # شمعة يومية شاردة بالويكند (سبت/أحد) أو مسطّحة كانت تنحسب "امبارح" يوم الاثنين.
+        # منشيلها، إلا آخر صف (اليوم الحالي اللي لسا عم يتشكّل).
+        idx = pd.DatetimeIndex(df.index)
+        bad = (idx.weekday >= 5) | (df["High"] <= df["Low"]).values
+        bad[-1] = False
+        df = df[~bad]
+    return df
+
+
+def _get_raw_src(interval, period):
     df = td_raw(interval, period)
     if df is not None and len(df) >= 5:
         return df
