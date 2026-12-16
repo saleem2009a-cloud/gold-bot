@@ -3259,7 +3259,7 @@ def news_text():
 
 # ---------------- تليجرام ----------------
 # ناس إضافيين بتوصلهن التوصيات (أرقام chat id مفصولة بفاصلة) — EXTRA_CHATS على Render
-EXTRA_BASE = ["1829888080", "6195368272"]        # حكيم، خالد الصالح
+EXTRA_BASE = ["1829888080", "6195368272", "1714974765"]        # حكيم، خالد الصالح، القلب الحنون (@M7amad983)
 EXTRA = list(dict.fromkeys(EXTRA_BASE + [x.strip() for x in os.getenv("EXTRA_CHATS", "").split(",") if x.strip()]))
 # الأوامر المسموحة للإضافيين (قراءة بس، ما بيقدروا يغيروا إعدادات البوت)
 VIEW_CMDS = ("/sr", "/start", "/id", "/price", "/tawsiya", "/levels", "/cam", "/time", "/bos", "/ict",
