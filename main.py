@@ -3824,7 +3824,9 @@ BTC_COST = float(os.getenv("BTC_COST", "0.0004"))   # سبريد/عمولة تق
 BTC_MAXBARS = 48                                    # أقصى مدة للصفقة: 48 ساعة
 BTC_COOL = 4 * 3600                                 # 4 ساعات راحة بعد كل صفقة
 btc = {"on": os.getenv("BTC_ON", "1") == "1", "sig": None, "be": False, "t0": None, "t_open": None,
-       "last_bar": None, "last_exit": 0, "src": "", "loaded": False}
+       "last_bar": None, "last_exit": 0, "src": "", "loaded": False,
+       "smc": os.getenv("BTC_SMC", "0") == "1",       # فلتر SMC (متوقف لحد ما ينجح /btcsmcbt)
+       "smce": os.getenv("BTC_SMCE", "0") == "1"}     # دخول SMC (متوقف لحد ما ينجح /btcsmcbt)
 btc_bt = {"running": False}
 _btc_cache = {}
 _btc_lock = threading.Lock()
@@ -3934,6 +3936,139 @@ def btc_eval(X, i):
     return None
 
 
+# ---------------- مفاهيم SMC للبتكوين (OB / FVG / سويب / BOS) ----------------
+# نفس دوال الذهب بالضبط. فلتر SMC: توصية البتكوين العادية لازم يكون معها مفهوم SMC واحد عالأقل
+# وما يكون كسر الهيكل ضعيف. دخول SMC: صفقة إضافية لما السعر يلمس OB/FVG بعد سويب أو كسر قوي.
+# الاتنين متوقفين افتراضياً لحد ما ينجحوا بـ /btcsmcbt (≥20 صفقة + ربح بالنصين).
+BTC_SMC_WIN = 260                                   # عدد الشموع اللي منمررها لدوال SMC
+
+
+def btc_smc(df, d, price, a):
+    """df = شموع ساعة مسكّرة. دوال الذهب بتعتبر آخر شمعة مفتوحة، فمنكرر آخر شمعة كشمعة وهمية"""
+    w = pd.concat([df, df.iloc[-1:]])
+    ob = order_block(w, d, price, a)
+    fv = fvg(w, d, price, a)
+    sw, _ = sweep(w, d, look=20, bars=3)
+    bq = bos_quality(w, d)
+    bos = bq["state"] if bq else None
+    n = int(bool(ob)) + int(bool(fv)) + int(bool(sw)) + int(bos == "strong")
+    return {"ob": bool(ob), "fvg": fv, "sw": bool(sw), "bos": bos, "n": n}
+
+
+def btc_smc_ok(m):
+    """فلتر SMC: مفهوم واحد عالأقل + الكسر مو ضعيف"""
+    return m["n"] >= 1 and m["bos"] != "weak"
+
+
+def btc_smc_text(m):
+    t = []
+    if m["ob"]:
+        t.append("أوردر بلوك ✅")
+    if m["fvg"]:
+        t.append(f"FVG ({m['fvg']}) ✅")
+    if m["sw"]:
+        t.append("سحب سيولة 💧✅")
+    if m["bos"] == "strong":
+        t.append("كسر هيكل قوي 🧱✅")
+    elif m["bos"] == "weak":
+        t.append("كسر هيكل ضعيف ⚠️")
+    return "SMC: " + (" + ".join(t) if t else "ما في")
+
+
+def btc_smc_at(h1, X, i, d, price):
+    df = h1.iloc[max(0, i + 1 - BTC_SMC_WIN):i + 1]
+    return btc_smc(df, d, price, X["a"][i])
+
+
+def btc_smc_entry(h1, X, i):
+    """دخول SMC: ترند H4 + السعر لمس OB أو FVG + (سويب أو كسر قوي) + شمعة تأكيد"""
+    if i < 250:
+        return None
+    o, h, l, c, a, r = X["o"], X["h"], X["l"], X["c"], X["a"][i], X["rsi"][i]
+    for d in (1, -1):
+        if X["t4"][i] != d or (c[i] - X["e200"][i]) * d <= 0:
+            continue
+        if d == 1:
+            trig = c[i] > o[i] and c[i] > h[i - 1] and 40 <= r <= 70
+            tap, stop = l[i - 2:i + 1].min(), l[i - 4:i + 1].min() - 0.3 * a
+        else:
+            trig = c[i] < o[i] and c[i] < l[i - 1] and 30 <= r <= 60
+            tap, stop = h[i - 2:i + 1].max(), h[i - 4:i + 1].max() + 0.3 * a
+        if not trig:
+            continue
+        m = btc_smc_at(h1, X, i, d, tap)
+        if not ((m["ob"] or m["fvg"]) and (m["sw"] or m["bos"] == "strong")):
+            continue
+        entry = c[i]
+        risk = max(abs(entry - stop), 0.8 * a)
+        if risk > 3 * a:
+            return None
+        return {"dir": d, "entry": entry, "sl": entry - d * risk, "sl0": entry - d * risk,
+                "tp1": entry + d * risk, "tp": entry + 2 * d * risk, "risk": risk,
+                "t": str(X["idx"][i]), "rsi": r, "kind": "smc", "smc": m}
+    return None
+
+
+def run_btcsmc_bt(cid):
+    try:
+        reply(cid, "⏳ اختبار SMC على البتكوين (سنة، شموع ساعة)... ممكن ياخد كم دقيقة.")
+        h1 = btc_get(3600, 24 * 365)
+        X = btc_prep(h1)
+        n = len(X["c"])
+        mid = 250 + (n - 250) // 2
+
+        def base(i):
+            return btc_eval(X, i)
+
+        def filt(i):
+            s = btc_eval(X, i)
+            if s and not btc_smc_ok(btc_smc_at(h1, X, i, s["dir"], s["entry"])):
+                return None
+            return s
+
+        def combo(i):
+            return filt(i) or btc_smc_entry(h1, X, i)
+
+        def run(fn):
+            R, i, cool = [], 250, 0
+            while i < n - 1:
+                s = fn(i) if i >= cool else None
+                if s:
+                    j, r_ = btc_sim(X, i, s)
+                    R.append((i, r_))
+                    i, cool = j + 1, j + 1 + 4
+                    continue
+                i += 1
+            return R
+
+        def line(name, R):
+            if not R:
+                return f"{name}: ما طلعت صفقات", False
+            a_ = sum(r for k, r in R if k < mid)
+            b_ = sum(r for k, r in R if k >= mid)
+            win = sum(1 for _, r in R if r > 0)
+            ok = len(R) >= 20 and a_ > 0 and b_ > 0
+            return (f"{name}: {len(R)} صفقة | رابحة {100 * win / len(R):.0f}% | "
+                    f"المجموع {sum(r for _, r in R):+.1f}R | النص1 {a_:+.1f}R | النص2 {b_:+.1f}R "
+                    f"{'✅' if ok else '❌'}"), ok
+
+        l0, _ = line("1) البتكوين الحالي (بدون SMC)", run(base))
+        l1, ok1 = line("2) مع فلتر SMC", run(filt))
+        l2, ok2 = line("3) فلتر SMC + دخول SMC", run(combo))
+        rec = []
+        rec.append("✅ فلتر SMC نجح حسب قاعدتك: شغّله /btcsmc_on" if ok1
+                   else "❌ فلتر SMC ما نجح: بيضل متوقف.")
+        rec.append("✅ دخول SMC نجح حسب قاعدتك: شغّله /btcsmce_on" if ok2
+                   else "❌ دخول SMC ما نجح: بيضل متوقف.")
+        reply(cid, f"₿ اختبار SMC للبتكوين ({h1.index[0]:%Y-%m-%d} ← {h1.index[-1]:%Y-%m-%d}، {btc['src']})\n"
+                   f"(القاعدة: 20 صفقة أو أكتر + ربح بالنصين، بعد السبريد)\n\n{l0}\n{l1}\n{l2}\n\n"
+                   + "\n".join(rec))
+    except Exception as e:
+        reply(cid, f"₿ خطأ باختبار SMC: {e}")
+    finally:
+        btc_bt["running"] = False
+
+
 def btc_sim(X, i, s):
     """نتيجة الصفقة على شموع H1 اللي بعد الإشارة (الوقف قبل الهدف إذا انضربوا بنفس الشمعة)"""
     d, sl, be = s["dir"], s["sl"], False
@@ -3997,6 +4132,7 @@ def btc_persist():
         s = btc["sig"]
         b = journal["db"].setdefault("btc", {})
         b["on"] = btc["on"]
+        b["smc"], b["smce"] = btc["smc"], btc["smce"]
         b["open"] = None if not s else {
             "sig": {k: (int(s[k]) if k == "dir" else float(s[k]))
                     for k in ("dir", "entry", "sl", "sl0", "tp1", "tp", "risk")},
@@ -4012,6 +4148,9 @@ def btc_restore():
         b = journal["db"].get("btc") or {}
         if "on" in b:
             btc["on"] = bool(b["on"])
+        for k in ("smc", "smce"):
+            if k in b:
+                btc[k] = bool(b[k])
         o = b.get("open")
         if o:
             t_open = pd.Timestamp(o.get("t_open") or o["t0"])
@@ -4079,8 +4218,12 @@ def btc_signal_text(s):
             f"الوقف: {btc_fmt(s['sl'])} ({btc_fmt(s['risk'])} $)\n"
             f"الهدف 1: {btc_fmt(s['tp1'])} (بعده انقل الوقف للدخول)\n"
             f"الهدف 2: {btc_fmt(s['tp'])}\n"
-            f"السبب: ترند {'صاعد' if d == 1 else 'هابط'} على H4 + رجوع لـEMA21 على الساعة + كسر "
-            f"{'قمة' if d == 1 else 'قاع'} الشمعة اللي قبلها\n"
+            + (f"السبب: دخول SMC 🧩 — ترند {'صاعد' if d == 1 else 'هابط'} على H4 + لمس OB/FVG بعد سحب سيولة أو كسر قوي + شمعة تأكيد\n"
+               if s.get("kind") == "smc" else
+               f"السبب: ترند {'صاعد' if d == 1 else 'هابط'} على H4 + رجوع لـEMA21 على الساعة + كسر "
+               f"{'قمة' if d == 1 else 'قاع'} الشمعة اللي قبلها\n")
+            + (f"🧩 {btc_smc_text(s['smc'])}\n" if s.get("smc") else "")
+            +
             f"المدة: لحد 48 ساعة | السعر من {btc['src'] or 'Coinbase'} (منصتك ممكن تفرق شوي)\n"
             "⚠️ البتكوين متقلب كتير: حجم صغير ورافعة قليلة.\n"
             "لإيقاف توصيات البتكوين: /btc_off")
@@ -4099,7 +4242,18 @@ def btc_step():
         return                                           # منحلل بس لما تسكر شمعة ساعة جديدة
     btc["last_bar"] = h1.index[-1]
     X = btc_prep(h1)
-    s = btc_eval(X, len(X["c"]) - 1)
+    i = len(X["c"]) - 1
+    s = btc_eval(X, i)
+    if s:
+        try:
+            s["smc"] = btc_smc_at(h1, X, i, s["dir"], s["entry"])
+        except Exception as e:
+            print(f"[btc] smc error: {e}", flush=True)
+        if btc["smc"] and s.get("smc") and not btc_smc_ok(s["smc"]):
+            print(f"[btc] signal skipped by SMC filter: {s['smc']}", flush=True)
+            s = None
+    if not s and btc["smce"]:
+        s = btc_smc_entry(h1, X, i)
     if not s:
         return
     now = pd.Timestamp.now(tz="UTC")
@@ -4147,7 +4301,8 @@ def btc_status():
         n = sum(st.get(k, 0) for k in ("tp", "tr", "sl", "be", "exp"))
         if n:
             L.append(f"النتائج: {n} صفقة | 🎯{st['tp']} 🛑{st['sl']} ⚪{st['be']} ⌛{st['exp']} | المجموع {st['R']:+.1f}R")
-    L.append("/btc_on تشغيل | /btc_off إيقاف | /btcbt اختبار على سنة")
+    L.append(f"🧩 فلتر SMC: {'شغال ✅' if btc['smc'] else 'متوقف ⏸️'} | دخول SMC: {'شغال ✅' if btc['smce'] else 'متوقف ⏸️'}")
+    L.append("/btc_on تشغيل | /btc_off إيقاف | /btcbt اختبار على سنة | /btcsmcbt اختبار SMC")
     return "\n".join(L)
 
 
@@ -4940,6 +5095,26 @@ def commands():
                     if not bf["loaded"]:
                         bf_restore()
                     reply(cid, bf_status())
+                elif text.startswith("/btcsmcbt"):
+                    if btc_bt["running"]:
+                        reply(cid, "في اختبار بتكوين شغال، انتظر النتيجة.")
+                    else:
+                        btc_bt["running"] = True
+                        threading.Thread(target=run_btcsmc_bt, args=(cid,), daemon=True).start()
+                elif text.startswith("/btcsmce_on") or text.startswith("/btcsmce_off"):
+                    if not btc["loaded"]:
+                        btc_restore()
+                    btc["smce"] = text.startswith("/btcsmce_on")
+                    btc_persist()
+                    reply(cid, "🧩₿ دخول SMC للبتكوين " + ("شغال ✅ (صفقات إضافية عند OB/FVG بعد سحب سيولة أو كسر قوي)."
+                                                       if btc["smce"] else "متوقف ⏸️."))
+                elif text.startswith("/btcsmc_on") or text.startswith("/btcsmc_off"):
+                    if not btc["loaded"]:
+                        btc_restore()
+                    btc["smc"] = text.startswith("/btcsmc_on")
+                    btc_persist()
+                    reply(cid, "🧩₿ فلتر SMC للبتكوين " + ("شغال ✅ (التوصية لازم يكون معها OB/FVG/سيولة/كسر قوي، وبلا كسر ضعيف)."
+                                                      if btc["smc"] else "متوقف ⏸️ (تحليل SMC بيضل ينكتب بالتوصية كمعلومة)."))
                 elif text.startswith("/btc_on"):
                     btc["on"] = True
                     btc["last_bar"] = None
@@ -5261,7 +5436,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
