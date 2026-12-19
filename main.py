@@ -4753,6 +4753,84 @@ def bh_status():
     return "\n".join(L)
 
 
+# ===================== اختبار صفقات الذهب القصيرة (15 دقيقة) ⏱🥇 =====================
+# اختبار بس، ما بيبعت توصيات. كل صفقة مدتها شمعة M15 وحدة (15 دقيقة) بالأكتر.
+# 6 أفكار سكالب × طريقتين خروج، على آخر ~60 يوم، بعد السبريد. صفقة وحدة بنفس الوقت.
+g15_bt = {"running": False}
+
+
+def g15_sims(o, h, l, c, a, sig, mode):
+    """mode: 'time' = خروج بإغلاق الشمعة الجاية | 'sltp' = وقف 0.5 ATR وهدف 1 ATR جوا الشمعة الجاية"""
+    out, last, n = [], -1, len(c)
+    for i in np.nonzero(sig)[0]:
+        if i < 200 or i <= last or i + 1 >= n:
+            continue
+        s, e, j = int(sig[i]), c[i], i + 1
+        ex = c[j]
+        if mode == "sltp":
+            sl, tp = e - s * 0.5 * a[i], e + s * 1.0 * a[i]
+            if (l[j] <= sl) if s == 1 else (h[j] >= sl):
+                ex = sl                                 # إذا الوقف والهدف بنفس الشمعة: منحسبها خسارة
+            elif (h[j] >= tp) if s == 1 else (l[j] <= tp):
+                ex = tp
+        out.append((i, s * (ex - e) - SPREAD))
+        last = j
+    return out
+
+
+def run_g15_bt(cid):
+    try:
+        reply(cid, "⏳ اختبار صفقات الذهب القصيرة (15 دقيقة) على آخر ~60 يوم... ممكن ياخد دقيقة.")
+        raw = get_raw("15m", "60d")
+        raw = raw[["Open", "High", "Low", "Close"]].dropna()
+        o, h, l, c = (raw[k].values.astype(float) for k in ("Open", "High", "Low", "Close"))
+        cs = raw["Close"].astype(float)
+        pc = np.r_[c[0], c[:-1]]
+        a = pd.Series(np.maximum(h - l, np.maximum(abs(h - pc), abs(l - pc)))).rolling(14).mean().values
+        e20, e50, e200 = (ema(cs, k).values for k in (20, 50, 200))
+        r7 = rsi(cs, 7).values
+        hi4 = pd.Series(h).rolling(4).max().shift(1).values
+        lo4 = pd.Series(l).rolling(4).min().shift(1).values
+        rng, body = h - l, c - o
+        z = np.zeros(len(c), int)
+        big = rng > 2.0 * a
+        s1 = z.copy(); s1[big & (body > 0) & (c > h - 0.2 * rng)] = 1; s1[big & (body < 0) & (c < l + 0.2 * rng)] = -1
+        s2 = z.copy(); s2[c > hi4] = 1; s2[c < lo4] = -1
+        s3 = z.copy(); s3[r7 < 20] = 1; s3[r7 > 80] = -1
+        up, dn = (e20 > e50) & (e50 > e200), (e20 < e50) & (e50 < e200)
+        s4 = z.copy(); s4[up & (l <= e20) & (c > e20) & (body > 0)] = 1; s4[dn & (h >= e20) & (c < e20) & (body < 0)] = -1
+        ideas = [("شمعة كبيرة — مع الحركة", s1), ("شمعة كبيرة — عكس الحركة", -s1),
+                 ("كسر قمة/قاع آخر ساعة", s2), ("عكس كسر آخر ساعة", -s2),
+                 ("RSI7 متطرف — عكس", s3), ("رجوع لـ EMA20 مع الترند", s4)]
+        days = max((raw.index[-1] - raw.index[0]).days, 1)
+        L = [f"⏱🥇 صفقات ذهب قصيرة (15 دقيقة بالأكتر)",
+             f"البيانات: {raw.index[0]:%Y-%m-%d} ← {raw.index[-1]:%Y-%m-%d} ({used.get('sym')}) | السبريد {SPREAD}$ بالصفقة",
+             "الأرقام بالدولار لكل أونصة (يعني لكل لوت 0.01)"]
+        best = None
+        for title, sg in ideas:
+            for mode, mt in (("time", "خروج بعد 15د"), ("sltp", "وقف½/هدف1 ATR")):
+                R = g15_sims(o, h, l, c, a, sg, mode)
+                if not R:
+                    continue
+                r = [x for _, x in R]
+                hlf = len(r) // 2
+                gross = np.mean(r) + SPREAD
+                ok = len(r) >= 20 and sum(r[:hlf]) > 0 and sum(r[hlf:]) > 0
+                if best is None or np.mean(r) > best[0]:
+                    best = (np.mean(r), f"{title} ({mt})")
+                L.append(f"{'✅' if ok else '❌'} {title} | {mt}\n"
+                         f"   {len(r)} صفقة (~{len(r) / days * 7:.0f}/أسبوع) | رابحة {100 * sum(x > 0 for x in r) / len(r):.0f}%"
+                         f" | قبل السبريد {gross:+.2f}$ | بعده {np.mean(r):+.2f}$ بالصفقة"
+                         f"\n   نص1 {sum(r[:hlf]):+.1f}$ | نص2 {sum(r[hlf:]):+.1f}$")
+        L += ["", f"الأحسن: {best[1]} ({best[0]:+.2f}$ بالصفقة بعد السبريد)" if best else "ما طلعت صفقات.",
+              "✅ = ربح بالنصّين بعد السبريد (قاعدتك). هاد اختبار بس، ما بيبعت توصيات."]
+        reply(cid, "\n".join(L))
+    except Exception as e:
+        reply(cid, f"⏱🥇 خطأ بالاختبار: {e}")
+    finally:
+        g15_bt["running"] = False
+
+
 # ===================== كسر يومي 📈 (ذهب + بتكوين) =====================
 # القاعدة (طلعت رابحة باختبار سنين على الذهب والبتكوين، عكس فكرة CRT):
 # شمعة يوم مسكّرة فوق قمة امبارح + السعر فوق متوسط 50 يوم ← شراء. (والعكس للبيع)
@@ -5291,6 +5369,12 @@ def commands():
                     reply(cid, fmt(rr, full=True) + (
                         f"\n\n📰⚠️ انتبه: خبر قوي قريب ({nb['title']} {news_local(nb['t']):%H:%M}). "
                         "الأفضل عدم الدخول الآن." if nb else ""))
+                elif text.startswith("/g15bt"):
+                    if g15_bt["running"]:
+                        reply(cid, "اختبار صفقات الذهب القصيرة شغال، انتظر النتيجة.")
+                    else:
+                        g15_bt["running"] = True
+                        threading.Thread(target=run_g15_bt, args=(cid,), daemon=True).start()
                 elif text.startswith("/d1_on"):
                     if not d1["loaded"]:
                         d1_restore()
@@ -5720,7 +5804,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/g15bt اختبار صفقات ذهب قصيرة (15 دقيقة) ⏱🥇\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
