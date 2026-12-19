@@ -4831,6 +4831,151 @@ def run_g15_bt(cid):
         g15_bt["running"] = False
 
 
+# ===================== عكس الشمعة الكبيرة ⏱ (إشارة حية للذهب، 15 دقيقة) =====================
+# الفكرة الوحيدة اللي نجحت بـ /g15bt: شمعة M15 أكبر من 2×ATR وسكّرت قرب طرفها ← دخول عكسها،
+# والخروج بعد 15 دقيقة بالضبط (مع إغلاق الشمعة الجاية). وقف طوارئ بعيد 2×ATR (مو جزء من الاختبار).
+# بدها بيانات فورية (Twelve Data). متوقفة افتراضياً: /g15_on. للديمو لحد 30 صفقة.
+GK_BIG = 2.0
+GK_EMERG = 2.0
+gk = {"on": os.getenv("G15_ON", "0") == "1", "sig": None, "done": None, "loaded": False}
+
+
+def gk_persist():
+    try:
+        journal_load()
+        b = journal["db"].setdefault("g15", {})
+        b["on"] = gk["on"]
+        s = gk["sig"]
+        b["open"] = None if not s else {k: (str(s[k]) if k == "exit_t" else
+                                            (int(s[k]) if k == "dir" else round(float(s[k]), 2)))
+                                        for k in ("dir", "entry", "sl", "exit_t")}
+        journal_save()
+    except Exception as e:
+        print(f"[g15] persist error: {e}", flush=True)
+
+
+def gk_restore():
+    try:
+        journal_load()
+        b = journal["db"].get("g15") or {}
+        if "on" in b:
+            gk["on"] = bool(b["on"])
+        o = b.get("open")
+        if o and pd.Timestamp.now(tz="UTC") < pd.Timestamp(o["exit_t"]) + pd.Timedelta(minutes=30):
+            gk["sig"] = dict(o)
+    except Exception as e:
+        print(f"[g15] restore error: {e}", flush=True)
+    gk["loaded"] = True
+
+
+def gk_record(usd, text):
+    send(f"⏱ {text}")
+    try:
+        b = journal["db"].setdefault("g15", {})
+        st = b.setdefault("st", {"n": 0, "w": 0, "usd": 0.0})
+        st["n"] += 1
+        st["w"] += 1 if usd > 0 else 0
+        st["usd"] = round(st["usd"] + usd, 2)
+    except Exception as e:
+        print(f"[g15] record error: {e}", flush=True)
+    gk["sig"] = None
+    gk_persist()
+
+
+def gk_fresh15():
+    """شموع M15 فورية: منجبر تحديث نسخة Twelve Data مرة بعد ما تسكر كل شمعة"""
+    old = None
+    with _td_lock:
+        if "15m" in _td:
+            old = _td["15m"]
+            _td["15m"] = (0, old[1])
+    df = get("15m", "5d")
+    with _td_lock:
+        if old and _td.get("15m", (1,))[0] == 0:
+            _td["15m"] = old                         # فشل التحديث: رجّع النسخة القديمة متل ما كانت
+    return df, used.get("sym") == "XAU/USD (فوري)"
+
+
+def gk_step():
+    if not gk["loaded"]:
+        gk_restore()
+    if not gk["on"]:
+        return
+    now = pd.Timestamp.now(tz="UTC")
+    q = now.floor("15min")
+    if now - q < pd.Timedelta(seconds=20) or gk["done"] == q:
+        return                                       # منستنى 20 ثانية بعد إغلاق كل ربع ساعة، ومرة وحدة بس
+    gk["done"] = q
+    df, live = gk_fresh15()
+    price = float(df["Close"].iloc[-1])
+    s = gk["sig"]
+    if s:                                            # صفقة مفتوحة: وقف طوارئ أو انتهاء الـ15 دقيقة
+        d = s["dir"]
+        t_in = pd.Timestamp(s["exit_t"]) - pd.Timedelta(minutes=15)
+        part = df[df.index >= t_in]
+        hit = any(((r["Low"] <= s["sl"]) if d == 1 else (r["High"] >= s["sl"])) for _, r in part.iterrows())
+        if hit:
+            usd = (s["sl"] - s["entry"]) * d - SPREAD
+            gk_record(usd, f"🛑 عكس الشمعة الكبيرة: ضرب وقف الطوارئ {s['sl']:.2f} ({usd:+.2f}$ للأونصة).")
+        elif now >= pd.Timestamp(s["exit_t"]):
+            usd = (price - s["entry"]) * d - SPREAD
+            gk_record(usd, f"{'✅' if usd > 0 else '❌'} عكس الشمعة الكبيرة: سكّر الصفقة هلأ عند {price:.2f}"
+                           f" ({usd:+.2f}$ للأونصة بعد السبريد = {usd:+.2f}$ على لوت 0.01).")
+        return
+    if not live or not live_ok():
+        return                                       # بلا بيانات فورية الإشارة ما إلها معنى
+    closed = df[df.index + pd.Timedelta(minutes=15) <= now]
+    if len(closed) < 30:
+        return
+    o, h, l, c = (closed[k].values.astype(float) for k in ("Open", "High", "Low", "Close"))
+    pc = np.r_[c[0], c[:-1]]
+    a = float(pd.Series(np.maximum(h - l, np.maximum(abs(h - pc), abs(l - pc)))).rolling(14).mean().iloc[-1])
+    rng, body = h[-1] - l[-1], c[-1] - o[-1]
+    if closed.index[-1] != q - pd.Timedelta(minutes=15) or rng <= GK_BIG * a:
+        return
+    if body > 0 and c[-1] > h[-1] - 0.2 * rng:
+        d = -1
+    elif body < 0 and c[-1] < l[-1] + 0.2 * rng:
+        d = 1
+    else:
+        return
+    exit_t = q + pd.Timedelta(minutes=15)
+    sl = price - d * GK_EMERG * a
+    gk["sig"] = {"dir": d, "entry": price, "sl": sl, "exit_t": str(exit_t)}
+    send(f"⏱ عكس الشمعة الكبيرة (ذهب) — {'شراء 🟢' if d == 1 else 'بيع 🔴'}\n"
+         f"الدخول: هلأ {price:.2f}\n"
+         f"الخروج: بعد 15 دقيقة ({to_local(exit_t):%H:%M}) — البوت بيبعتلك رسالة الإغلاق\n"
+         f"وقف طوارئ: {sl:.2f}\n"
+         f"السبب: شمعة 15د كبيرة ({rng:.1f}$ = {rng / a:.1f}× المعدل) سكّرت قرب {'قمتها' if body > 0 else 'قاعها'}\n"
+         "⚠️ ديمو بس لحد 30 صفقة. لإيقافها: /g15_off")
+    gk_persist()
+
+
+def gk_loop():
+    time.sleep(45)
+    while True:
+        try:
+            gk_step()
+        except Exception as e:
+            print(f"[g15] error: {e}", flush=True)
+        time.sleep(10)
+
+
+def gk_status():
+    L = [f"⏱ عكس الشمعة الكبيرة (ذهب 15د): {'شغال ✅' if gk['on'] else 'متوقف ⏸️'}"]
+    s = gk["sig"]
+    L.append(f"صفقة مفتوحة: {'شراء' if s['dir'] == 1 else 'بيع'} من {s['entry']:.2f} | الخروج {to_local(pd.Timestamp(s['exit_t'])):%H:%M}"
+             if s else "لا صفقة مفتوحة")
+    st = (journal["db"].get("g15") or {}).get("st")
+    if st and st.get("n"):
+        L.append(f"النتائج: {st['n']} صفقة | رابحة {st['w']} ({100 * st['w'] / st['n']:.0f}%) | "
+                 f"المجموع {st['usd']:+.2f}$ للأونصة (لوت 0.01) | المتوسط {st['usd'] / st['n']:+.2f}$")
+        if st["n"] >= 30:
+            L.append("✔️ وصلنا 30 صفقة: " + ("رابحة بعد السبريد 👍" if st["usd"] > 0 else "خسرانة، الأحسن نطفيها."))
+    L.append("/g15_on تشغيل | /g15_off إيقاف | /g15bt اختبار")
+    return "\n".join(L)
+
+
 # ===================== كسر يومي 📈 (ذهب + بتكوين) =====================
 # القاعدة (طلعت رابحة باختبار سنين على الذهب والبتكوين، عكس فكرة CRT):
 # شمعة يوم مسكّرة فوق قمة امبارح + السعر فوق متوسط 50 يوم ← شراء. (والعكس للبيع)
@@ -5369,12 +5514,31 @@ def commands():
                     reply(cid, fmt(rr, full=True) + (
                         f"\n\n📰⚠️ انتبه: خبر قوي قريب ({nb['title']} {news_local(nb['t']):%H:%M}). "
                         "الأفضل عدم الدخول الآن." if nb else ""))
+                elif text.startswith("/g15_on"):
+                    if not gk["loaded"]:
+                        gk_restore()
+                    gk["on"] = True
+                    gk_persist()
+                    reply(cid, "⏱ عكس الشمعة الكبيرة شغال ✅. بيفحص بعد كل شمعة 15 دقيقة (بس مع بيانات فورية)."
+                               + ("" if TD_KEY else "\n⚠️ ما في مفتاح Twelve Data، فما رح تطلع إشارات.")
+                               + "\nلإيقافه: /g15_off")
+                elif text.startswith("/g15_off"):
+                    if not gk["loaded"]:
+                        gk_restore()
+                    had = gk["sig"] is not None
+                    gk.update(on=False, sig=None)
+                    gk_persist()
+                    reply(cid, "⏱ عكس الشمعة الكبيرة متوقف ⏸️." + ("\n(في صفقة مفتوحة، سكّرها بنفسك.)" if had else ""))
                 elif text.startswith("/g15bt"):
                     if g15_bt["running"]:
                         reply(cid, "اختبار صفقات الذهب القصيرة شغال، انتظر النتيجة.")
                     else:
                         g15_bt["running"] = True
                         threading.Thread(target=run_g15_bt, args=(cid,), daemon=True).start()
+                elif text.startswith("/g15"):
+                    if not gk["loaded"]:
+                        gk_restore()
+                    reply(cid, gk_status())
                 elif text.startswith("/d1_on"):
                     if not d1["loaded"]:
                         d1_restore()
@@ -5804,7 +5968,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/g15bt اختبار صفقات ذهب قصيرة (15 دقيقة) ⏱🥇\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/g15bt اختبار صفقات ذهب قصيرة (15 دقيقة) ⏱🥇\n/g15 حالة عكس الشمعة الكبيرة ⏱\n/g15_on /g15_off تشغيل/إيقاف عكس الشمعة الكبيرة\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
@@ -5843,6 +6007,7 @@ except Exception as e:
     print(f"[week] {e}", flush=True)
 threading.Thread(target=loop, daemon=True).start()
 threading.Thread(target=btc_loop, daemon=True).start()
+threading.Thread(target=gk_loop, daemon=True).start()
 threading.Thread(target=commands, daemon=True).start()
 threading.Thread(target=keepalive, daemon=True).start()
 threading.Thread(target=holiday_loop, daemon=True).start()
