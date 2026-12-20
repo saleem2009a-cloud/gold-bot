@@ -2900,6 +2900,17 @@ def journal_load():
             return                           # رسالة السجل موجودة بس ما انقرت: لا نكتب فوقها
         journal["db"], journal["msg_id"] = db, pm.get("message_id")
         print("[journal] loaded from pinned message", flush=True)
+    else:
+        # ما لقينا رسالة السجل المثبتة (20-12-2026: بعد إعادة تشغيل انكتب سجل فاضي فوق السجل القديم).
+        # منبلّش بسجل فاضي بس ما منحفظه لحد ما تصير صفقة حقيقية، ومنبعت تنبيه لصاحب البوت.
+        journal["fresh"] = True
+        print(f"[journal] no pinned journal found (pinned starts: {txt[:30]!r})", flush=True)
+        try:
+            tg("sendMessage", chat_id=CHAT,
+               text="⚠️ ما لقيت رسالة السجل 📒 المثبتة. إذا عندك رسالة السجل القديمة، "
+                    "اعمل Reply عليها واكتب /restore لترجع النتائج.")
+        except Exception:
+            pass
     journal["loaded"] = True
 
 
@@ -2927,6 +2938,12 @@ def journal_save():
     if not journal["loaded"]:                # ما قدرنا نقرأ السجل القديم: لا ننشئ سجل فاضي يمسحه
         print("[journal] save skipped (journal not loaded)", flush=True)
         return
+    if journal.get("fresh"):
+        db_ = journal["db"]
+        if not db_.get("last") and not any(kn(v) for v in db_["k"].values()):
+            print("[journal] save skipped (fresh empty journal, waiting for a trade or /restore)", flush=True)
+            return
+        journal["fresh"] = False
     txt = JTAG + json.dumps(journal["db"], ensure_ascii=False, separators=(",", ":"))
     if journal["msg_id"]:
         r = tg("editMessageText", chat_id=CHAT, message_id=journal["msg_id"], text=txt)
@@ -6210,7 +6227,7 @@ def commands():
                         journal_load()
                         db["scalp_open"] = journal["db"].get("scalp_open") or db.get("scalp_open")
                         db["btc"] = journal["db"].get("btc") or db.get("btc")
-                        journal["db"], journal["loaded"] = db, True
+                        journal["db"], journal["loaded"], journal["fresh"] = db, True, False
                         journal_save()
                         reply(cid, "✅ رجّعت السجل القديم.\n\n" + stats_text())
                 elif text.startswith("/stats_reset"):
@@ -6219,6 +6236,7 @@ def commands():
                                      "scalp_open": journal["db"].get("scalp_open"),
                                      "wk_sent": journal["db"].get("wk_sent"),
                                      "btc": {"on": btc["on"], "open": (journal["db"].get("btc") or {}).get("open")}}
+                    journal["fresh"] = False
                     week_base()
                     journal_save()
                     reply(cid, "🧹 تم تصفير السجل.")
