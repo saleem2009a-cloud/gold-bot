@@ -642,6 +642,57 @@ def sweep(df, d, look=20, bars=2):
 # فبيصير القاع "محمي" ومنطقي نشتري منه. الكسر الضعيف = قمة جديدة بدون سحب سيولة، فالقاع "غير محمي"
 # وتحته ستوبات لسا ما انضربت، فاحتمال السعر يرجع ياخدها. (والعكس للبيع.)
 bosf = {"on": os.getenv("BOSF_ON", "0") == "1"}   # فلتر الكسر الضعيف — مطفي لحد ما يثبته /backtest
+# ---- حماية بعد الخسارة (20-12-2026): يوم 17-12 البوت باع 3 مرات ورا بعض والسعر طالع وضرب الوقف بالتلاتة ----
+# بعد وقف كامل لتوصية قوية: ما في توصية قوية بنفس الاتجاه لـ REVG_H ساعات.
+# بعد خسارتين ورا بعض بنفس الاتجاه: ما في توصية قوية بنفس الاتجاه لـ 24 ساعة.
+# مطفية لحد ما يثبتها /revgbt (≥20 صفقة + ربح بالنصين + أحسن من بدونها بالنصين).
+revg = {"on": os.getenv("REVG_ON", "0") == "1"}
+REVG_H = float(os.getenv("REVG_H", "4"))
+REVG_DAY = 24.0
+revg_st = {1: {"t": 0.0, "n": 0}, -1: {"t": 0.0, "n": 0}}
+revg_note = {"key": None}
+
+
+def revg_why(d, now=None):
+    """سبب منع توصية قوية بالاتجاه d (أو None إذا مسموحة). بتشتغل بس إذا الحماية مفعّلة."""
+    if not revg["on"] or d not in revg_st:
+        return None
+    s_ = revg_st[d]
+    if not s_["t"] or not s_["n"]:
+        return None
+    el = ((now or time.time()) - s_["t"]) / 3600
+    side = "شراء" if d == 1 else "بيع"
+    if s_["n"] >= 2 and el < REVG_DAY:
+        return f"خسارتين ورا بعض بال{side}، الاتجاه موقوف لحد {REVG_DAY - el:.0f} ساعة كمان"
+    if el < REVG_H:
+        return f"آخر {side} ضرب الوقف، ممنوع نفس الاتجاه لحد {REVG_H - el:.1f} ساعة كمان"
+    return None
+
+
+def revg_record(kind, d, res):
+    """منسجل نتيجة التوصية القوية (حتى لو الحماية مطفية، لتشتغل فوراً لما تنفعّل)."""
+    if kind != "strong" or d not in revg_st:
+        return
+    s_ = revg_st[d]
+    if res == "sl":
+        s_["n"] += 1
+        s_["t"] = time.time()
+    elif res in ("tp", "tr"):
+        s_["n"] = 0
+    try:
+        journal_load()
+        journal["db"]["revg"] = {str(k): v for k, v in revg_st.items()}   # بينحفظ مع السجل بعد journal_add
+    except Exception as e:
+        print(f"[revg] record error: {e}", flush=True)
+
+
+def revg_restore():
+    try:
+        journal_load()
+        for k, v in (journal["db"].get("revg") or {}).items():
+            revg_st[int(k)].update(t=float(v.get("t", 0)), n=int(v.get("n", 0)))
+    except Exception as e:
+        print(f"[revg] restore error: {e}", flush=True)
 
 
 def bos_quality(df, d, w=3, look=150, sweep_look=30, max_age=48):
@@ -2649,6 +2700,98 @@ def run_backtest(cid, days):
         bt["running"] = False
 
 
+def run_revg_bt(cid, days):
+    """مقارنة التوصيات القوية بدون/مع الحماية بعد الخسارة. محاكاة متسلسلة متل البث المباشر:
+    صفقة وحدة مفتوحة بنفس الوقت، نفس الاتجاه بعد ساعة على الأقل، انتهاء بعد 24 ساعة."""
+    try:
+        reply(cid, f"⏳ بدأ اختبار الحماية بعد الخسارة 🛡️ ({days} يوم على H1). ممكن ياخد عدة دقائق...")
+        raw = get_raw("1h", "730d")
+        idx = raw.index.tz_convert("UTC") if raw.index.tz is not None else raw.index.tz_localize("UTC")
+        n = len(raw)
+        start = max(300, n - int(days * 23))
+        sig, errs = {}, 0
+        for i in range(start, n - 2):
+            if not allday["on"] and not (SESSION[0] <= idx[i].hour < SESSION[1]):
+                continue
+            try:
+                w = raw.iloc[max(0, i - 1500):i + 1].copy()
+                o = float(w["Open"].iloc[-1])
+                for k in ("Open", "High", "Low", "Close"):
+                    w.iloc[-1, w.columns.get_loc(k)] = o     # الشمعة الحالية لم تُغلق بعد
+                h4 = w.resample("4h").agg(OHLC).dropna()
+                d1 = w.resample("1D").agg(OHLC).dropna()
+                if len(d1) < 60 or len(h4) < 60:
+                    continue
+                r = evaluate(d1, w, h4, None, o, idx[i].hour, today=idx[i].date(), ts=idx[i])
+                if r["dir"] and r["elite"]:
+                    sig[i] = (r["dir"], r["entry"], r["sl"], r["tp1"], r["tp"])
+            except Exception:
+                errs += 1
+
+        def run(guard):
+            out, cut = [], []                    # cut: صفقات كانت الحماية رح تمنعها (بدون الحماية)
+            free, last_d, last_x = start, None, -99
+            st = {1: [None, 0], -1: [None, 0]}   # [شمعة آخر خسارة، عدد الخسارات ورا بعض]
+            for i in sorted(sig):
+                if i < free:
+                    continue
+                d, e, sl, t1, tp = sig[i]
+                if d == last_d and i - last_x < 2:
+                    continue                     # نفس الاتجاه: ساعة على الأقل بعد آخر خروج
+                blocked = False
+                if st[d][0] is not None and st[d][1]:
+                    el = i - st[d][0]
+                    blocked = (st[d][1] >= 2 and el < REVG_DAY) or el < REVG_H
+                if blocked and guard:
+                    continue
+                info = {}
+                R, j = sim_trade(raw, i, d, e, sl, t1, tp, 24, tr=trail["on"], info=info)
+                out.append((i, R))
+                if blocked:
+                    cut.append(R)
+                free, last_d, last_x = j + 1, d, j
+                if info.get("hit") == "stop" and not info.get("be"):
+                    st[d] = [j, st[d][1] + 1]
+                elif info.get("hit") in ("tp", "stop") and R >= 0.1:
+                    st[d][1] = 0
+            return out, cut
+
+        B, cut = run(False)
+        G, _ = run(True)
+        mid = (start + n) // 2
+
+        def line(lbl, X):
+            if not X:
+                return f"{lbl}: لا صفقات"
+            s_ = stats(X)
+            pf = "∞" if s_["pf"] == float("inf") else f"{s_['pf']:.2f}"
+            return (f"{lbl}: {s_['n']} صفقة | نجاح {s_['win']:.0f}% | متوسط {s_['avg']:+.2f}R | "
+                    f"المجموع {s_['tot']:+.1f}R | PF {pf} | أقصى هبوط {s_['dd']:.1f}R")
+        b1 = [R for i, R in B if i < mid]
+        b2 = [R for i, R in B if i >= mid]
+        g1 = [R for i, R in G if i < mid]
+        g2 = [R for i, R in G if i >= mid]
+        L = [f"🛡️ اختبار الحماية بعد الخسارة: آخر {days} يوم على H1 (التوصيات القوية بس)",
+             f"القاعدة: بعد وقف، ما في نفس الاتجاه {REVG_H:g} ساعات | بعد خسارتين ورا بعض: 24 ساعة",
+             "⚠️ تقريبي: بدون بيانات M15، صفقة وحدة مفتوحة بنفس الوقت متل البوت.", "",
+             line("⚪ بدون حماية (متل هلأ)", [R for _, R in B]),
+             line("🛡️ مع الحماية", [R for _, R in G]),
+             line("✂️ الصفقات اللي كانت الحماية رح تمنعها", cut), "",
+             line("النص الأول بدون", b1), line("النص الأول مع", g1),
+             line("النص التاني بدون", b2), line("النص التاني مع", g2)]
+        ok = (len(G) >= 20 and g1 and g2 and sum(g1) > 0 and sum(g2) > 0
+              and sum(g1) > sum(b1) and sum(g2) > sum(b2))
+        L += ["", "القرار: " + ("✅ الحماية ربحانة بالنصين وأحسن من بدونها بالنصين (≥20 صفقة) → شغّل /revg_on"
+                               if ok else "❌ الحماية ما ثبتت بالنصين → خليها مطفية (/revg_off)")]
+        if errs:
+            L.append(f"(تجاوز {errs} شمعة بسبب أخطاء بيانات)")
+        reply(cid, "\n".join(L))
+    except Exception as e:
+        reply(cid, f"❌ فشل اختبار الحماية: {e}")
+    finally:
+        bt["running"] = False
+
+
 def dist_line(r):
     """المسافات بالدولار، لتحطها من سعر دخولك الفعلي على منصتك"""
     e = r["entry"]
@@ -3063,12 +3206,14 @@ def _track():
     if hit_sl:
         res, rv = exit_res(s, active["be"])
         send(exit_msg(res, rv))
+        revg_record(active.get("kind", "strong"), d, res)
         journal_add(active.get("kind", "strong"), d, s["entry"], res, rv)
         last["t"] = time.time()
         active.update(sig=None, best=None)
     elif hit_tp:
         rr_ = abs(s["tp"] - s["entry"]) / max(abs(s["entry"] - s.get("sl0", s["entry"])), 1e-9)
         send(f"🎯 تحقق الهدف النهائي! ربح {rr_:.1f}R ✅")
+        revg_record(active.get("kind", "strong"), d, "tp")
         journal_add(active.get("kind", "strong"), d, s["entry"], "tp", round(rr_, 2))
         last["t"] = time.time()
         active.update(sig=None, best=None)
@@ -5632,6 +5777,18 @@ def btc_sr_text():
     return "\n".join(L)
 
 
+def revg_note_block(r):
+    """True إذا الحماية مانعة التوصية. منبعت تنبيه مرة وحدة لكل خسارة."""
+    why = revg_why(r["dir"])
+    if not why:
+        return False
+    key = (r["dir"], revg_st[r["dir"]]["t"])
+    if revg_note["key"] != key:
+        revg_note["key"] = key
+        send(f"🛡️ انمنعت توصية قوية {'شراء' if r['dir'] == 1 else 'بيع'} عند {r['price']:.2f}: {why}")
+    return True
+
+
 def loop():
     while True:
         try:
@@ -5695,6 +5852,7 @@ def loop():
                            "وقت توقف السوق" if not live_ok() else
                            "خبر قوي" if nb else
                            "في توصية مفتوحة" if active["sig"] is not None else
+                           "حماية بعد خسارة" if revg_why(r["dir"]) else
                            "صفقة سريعة مفتوحة" if (scalp["sig"] and scalp["sig"]["dir"] == r["dir"]) else
                            "انتظار ساعة بعد آخر توصية" if (r["dir"] == last["dir"] and time.time() - last["t"] <= COOLDOWN)
                            else None)
@@ -5709,6 +5867,7 @@ def loop():
             if (auto["on"] and (r["elite"] or r.get("fast") or r.get("range")) and live_ok()
                     and not nb
                     and active["sig"] is None
+                    and not (r.get("elite") and revg_note_block(r))              # حماية بعد خسارة (/revg_on)
                     and not (scalp["sig"] and scalp["sig"]["dir"] == r["dir"])   # صفقة سريعة مفتوحة بنفس الاتجاه
                     and (r["dir"] != last["dir"] or time.time() - last["t"] > COOLDOWN)):
                 go = True
@@ -6019,6 +6178,20 @@ def commands():
                     else:
                         bt["running"] = True
                         threading.Thread(target=run_scalp_bt, args=(cid,), daemon=True).start()
+                elif text.startswith("/revgbt"):
+                    if bt["running"]:
+                        reply(cid, "اختبار شغال حالياً، انتظر النتيجة.")
+                    else:
+                        bt["running"] = True
+                        days_ = max(60, min(700, num_arg(text, 365)))
+                        threading.Thread(target=run_revg_bt, args=(cid, days_), daemon=True).start()
+                elif text.startswith("/revg_on"):
+                    revg["on"] = True
+                    reply(cid, f"🛡️ الحماية بعد الخسارة شغالة: بعد وقف توصية قوية ما في نفس الاتجاه {REVG_H:g} ساعات، "
+                               "وبعد خسارتين ورا بعض بنفس الاتجاه ما في نفس الاتجاه 24 ساعة.")
+                elif text.startswith("/revg_off"):
+                    revg["on"] = False
+                    reply(cid, "🛡️ الحماية بعد الخسارة متوقفة (متل قبل).")
                 elif text.startswith("/trail_on"):
                     trail["on"] = True
                     reply(cid, f"📈 الوقف المتحرك مفعّل: بعد الهدف 1 الوقف بيلحق السعر على بعد {TRAIL_K:g}R "
@@ -6273,6 +6446,7 @@ def commands():
                                f"ICT: {'شغال 🎯' if ict_mode['on'] else 'متوقف'}\n"
                                f"فلتر الوقت الميت: {'شغال 🔒' if timef['on'] else 'متوقف'}\n"
                                f"فلتر الكسر الضعيف: {'شغال 🧱' if bosf['on'] else 'متوقف'}\n"
+                               f"الحماية بعد الخسارة: {'شغالة 🛡️' if revg['on'] else 'متوقفة'}\n"
                                f"الساعات: {'على مدار الساعة 🌍' if allday['on'] else 'لندن+نيويورك فقط'}\n"
                                f"الشروط: {'أصلية + خفيفة 🟡' if loose['on'] else 'أصلية بس 🔒'}\n"
                                f"بعد الهدف 1: {'وقف متحرك 📈' if trail['on'] else 'وقف ثابت عند الدخول ⚪'}\n"
@@ -6292,7 +6466,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/m30bt اختبار شمعة النص ساعة 🕧 (ذهب + بتكوين)\n/g15bt اختبار صفقات ذهب قصيرة (15 دقيقة) ⏱🥇\n/g15 حالة عكس الشمعة الكبيرة ⏱\n/g15_on /g15_off تشغيل/إيقاف عكس الشمعة الكبيرة\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btc30 حالة البتكوين على النص ساعة 🕧₿\n/btc30_on /btc30_off تشغيل/إيقاف البتكوين على النص ساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/m30bt اختبار شمعة النص ساعة 🕧 (ذهب + بتكوين)\n/g15bt اختبار صفقات ذهب قصيرة (15 دقيقة) ⏱🥇\n/g15 حالة عكس الشمعة الكبيرة ⏱\n/g15_on /g15_off تشغيل/إيقاف عكس الشمعة الكبيرة\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btc30 حالة البتكوين على النص ساعة 🕧₿\n/btc30_on /btc30_off تشغيل/إيقاف البتكوين على النص ساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/revgbt اختبار الحماية بعد الخسارة 🛡️\n/revg_on /revg_off الحماية بعد الخسارة\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
@@ -6325,6 +6499,7 @@ except Exception as e:
 
 scalp_restore()
 active_restore()
+revg_restore()
 try:
     week_base()                                  # بداية عدّ الأسبوع (إذا ما في وحدة محفوظة)
 except Exception as e:
