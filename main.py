@@ -5348,7 +5348,7 @@ def eth_get(gran, n):
     return df[df.index + pd.Timedelta(seconds=gran) <= now]
 
 
-def run_eth_bt(cid):
+def run_eth_bt(cid, days=180):
     try:
         reply(cid, "⏳ اختبار الإيثيريوم Ξ بأفكار البتكوين نفسها... ممكن ياخد 2-3 دقايق.")
         out = ["Ξ نتيجة اختبار الإيثيريوم (اختبار بس، ما في توصيات)", "التكلفة محسوبة: "
@@ -5386,11 +5386,16 @@ def run_eth_bt(cid):
         except Exception as e:
             out += [f"⏱ شموع الساعة: خطأ بالبيانات ({e})", ""]
         try:
-            m = eth_get(900, 96 * 180)
-            L, ok = m30_report(f"🕧 شموع النص ساعة ({eth_bt['src']})", m30_prep(m),
+            m = eth_get(900, 96 * days)
+            Xm = m30_prep(m)
+            L, ok = m30_report(f"🕧 شموع النص ساعة ({eth_bt['src']}، {days} يوم)", Xm,
                                lambda s_: ETH_COST * s_["entry"] / s_["risk"])
             out += L + [""]
             passed += ok
+            # فحص التحمّل: نفس الأفكار بتكلفة مضاعفة (سبريد الوسيط ممكن يكون أوسع من المحسوب)
+            L2, ok2 = m30_report(f"💸 نفس الشي بتكلفة مضاعفة ({ETH_COST * 200:.2f}%)", Xm,
+                                 lambda s_: 2 * ETH_COST * s_["entry"] / s_["risk"])
+            out += L2 + [""]
         except Exception as e:
             out += [f"🕧 النص ساعة: خطأ بالبيانات ({e})", ""]
         if passed:
@@ -6117,7 +6122,8 @@ def commands():
                         reply(cid, "اختبار الإيثيريوم شغال، انتظر النتيجة.")
                     else:
                         eth_bt["running"] = True
-                        threading.Thread(target=run_eth_bt, args=(cid,), daemon=True).start()
+                        threading.Thread(target=run_eth_bt, args=(cid, max(60, min(365, num_arg(text, 180)))),
+                                         daemon=True).start()
                 elif text.startswith("/m30bt"):
                     if m30_bt["running"]:
                         reply(cid, "اختبار شمعة النص ساعة شغال، انتظر النتيجة.")
