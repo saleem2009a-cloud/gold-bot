@@ -29,9 +29,65 @@ SESSION = (7, 20)                        # ساعات لندن + نيويورك 
 allday = {"on": os.getenv("ALLDAY", "1") == "1"}   # توصيات على مدار الساعة (ما عدا توقف السوق اليومي)
 
 
+def _easter(y):
+    a, b, c = y % 19, y // 100, y % 100
+    h = (19 * a + b - b // 4 - (b - (b + 8) // 25 + 1) // 3 + 15) % 30
+    k = (32 + 2 * (b % 4) + 2 * (c // 4) - h - c % 4) % 7
+    m = (a + 11 * h + 22 * k) // 451
+    return pd.Timestamp(y, (h + k - 7 * m + 114) // 31, (h + k - 7 * m + 114) % 31 + 1)
+
+
+def _holiday_list(y):
+    """أيام إغلاق الذهب الكامل بسنة y: (الاسم، اليوم، بداية الإغلاق، نهايته) بتوقيت نيويورك"""
+    D, H = pd.Timedelta(days=1), pd.Timedelta(hours=1)
+    out = [("الجمعة العظيمة", _easter(y) - 2 * D, 17 * H)]
+    x = pd.Timestamp(y, 12, 25)
+    if x.weekday() == 5:                         # السبت → العطلة يوم الجمعة قبله
+        out.append(("عيد الميلاد", x - D, 17 * H))
+    elif x.weekday() == 6:                       # الأحد → العطلة يوم الاثنين
+        out.append(("عيد الميلاد", x + D, 17 * H))
+    else:                                        # 24 ديسمبر إغلاق مبكر 13:45
+        out.append(("عيد الميلاد", x, 13.75 * H))
+    n = pd.Timestamp(y, 1, 1)
+    if n.weekday() == 6:
+        out.append(("رأس السنة", n + D, 17 * H))
+    elif n.weekday() != 5:
+        out.append(("رأس السنة", n, 17 * H))
+    return [(nm_, d, d - D + h, d + 18 * H) for nm_, d, h in out]
+
+
+_hol = {}
+
+
+def holiday_closed(now=None):
+    """اسم العطلة إذا الذهب مسكّر بسببها هلق، وإلا None"""
+    t = (now if now is not None else pd.Timestamp.now(tz="UTC")).tz_convert("America/New_York").tz_localize(None)
+    for y in (t.year, t.year + 1):
+        for nm_, _, a, b in _hol.setdefault(y, _holiday_list(y)):
+            if a <= t < b:
+                return nm_
+    return None
+
+
+def drop_holiday(df, daily=False):
+    """منشيل شموع العطل الوهمية (المصدر بيضل يبعت أسعار والسوق مسكّر)"""
+    idx = pd.DatetimeIndex(df.index)
+    if not len(idx):
+        return df
+    bad = np.zeros(len(idx), dtype=bool)
+    ny = (idx if idx.tz is None else idx.tz_convert("UTC").tz_localize(None)) if daily else \
+        (idx.tz_localize("UTC") if idx.tz is None else idx).tz_convert("America/New_York").tz_localize(None)
+    for y in range(idx[0].year, idx[-1].year + 2):
+        for _, d, a, b in _hol.setdefault(y, _holiday_list(y)):
+            bad |= np.asarray(ny.normalize() == d) if daily else np.asarray((ny >= a) & (ny < b))
+    return df if bad.all() else df[~bad]
+
+
 def market_closed(now=None):
-    """سوق الذهب مغلق: من إغلاق الجمعة 17:00 نيويورك لحد افتتاح الأحد 18:00 نيويورك"""
+    """سوق الذهب مغلق: عطلة (الميلاد/رأس السنة/الجمعة العظيمة)، أو من الجمعة 17:00 لحد الأحد 18:00 نيويورك"""
     now = now or pd.Timestamp.now(tz="UTC")
+    if holiday_closed(now):
+        return True
     ny = now.tz_convert("America/New_York")
     m, wd = ny.hour * 60 + ny.minute, ny.weekday()
     return (wd == 5 or (wd == 4 and m >= 17 * 60) or (wd == 6 and m < 18 * 60))
@@ -154,7 +210,7 @@ def get_raw(interval, period):
         bad = (idx.weekday >= 5) | (df["High"] <= df["Low"]).values
         bad[-1] = False
         df = df[~bad]
-    return df
+    return drop_holiday(df, daily=interval == "1d")
 
 
 def _get_raw_src(interval, period):
@@ -3208,6 +3264,13 @@ def _track():
     if not s:
         return
     now = pd.Timestamp.now(tz="UTC")
+    if holiday_closed(active["t0_orig"]):
+        send(f"🚫 إلغاء: توصية {'شراء' if s['dir'] == 1 else 'بيع'} من {s['entry']:.2f} طلعت بالغلط والسوق مسكّر "
+             f"({holiday_closed(active['t0_orig'])}). تجاهلها، وما رح تنحسب بالنتائج.")
+        active.update(sig=None, best=None)
+        return
+    if holiday_closed(now):
+        return                                   # السوق مسكّر: ما منحكم على الصفقة بأسعار وهمية
     if now - active["t0_orig"] > pd.Timedelta(hours=24):
         send("⌛ انتهت صلاحية التوصية (24 ساعة). تجاهلها وانتظر إعداداً جديداً.")
         journal_add(active.get("kind", "strong"), s["dir"], s["entry"], "exp", mtm(s))
@@ -5824,7 +5887,9 @@ def loop():
             except Exception as e:
                 print(f"[week] error: {e}", flush=True)
             if market_closed():
-                status["msg"] = "💤 السوق مغلق (عطلة نهاية الأسبوع) — يرجع البوت مع افتتاح الأحد"
+                hn_ = holiday_closed()
+                status["msg"] = (f"💤 السوق مغلق (عطلة {hn_}) — يرجع البوت مع الافتتاح" if hn_ else
+                                 "💤 السوق مغلق (عطلة نهاية الأسبوع) — يرجع البوت مع افتتاح الأحد")
                 status["t"] = time.time()
                 gc.collect()
                 time.sleep(CHECK_EVERY)
@@ -5989,7 +6054,8 @@ def commands():
                     if (rr["elite"] or rr.get("fast") or rr.get("range")) and ANTHROPIC_KEY:
                         rr["ai"] = ai_review(rr)
                     nb = news_block()
-                    reply(cid, fmt(rr, full=True) + (
+                    reply(cid, ("💤 السوق مسكّر هلق: هاد تحليل على آخر سعر، مو توصية دخول.\n\n" if market_closed() else "")
+                          + fmt(rr, full=True) + (
                         f"\n\n📰⚠️ انتبه: خبر قوي قريب ({nb['title']} {news_local(nb['t']):%H:%M}). "
                         "الأفضل عدم الدخول الآن." if nb else ""))
                 elif text.startswith("/g15_on"):
