@@ -6023,14 +6023,14 @@ def dt_data():
 
 
 def dt_scan(df, d):
-    """d=-1 قمتين (بيع)، d=1 قاعين (شراء). بيرجع [(رقم شمعة الدخول، النتيجة $ للأونصة، مع الترند؟)]"""
+    """d=-1 قمتين (بيع)، d=1 قاعين (شراء). بيرجع [(شمعة الدخول، النتيجة $ للأونصة، مع الترند؟، شمعة الخروج، خلصت؟)]"""
     o, h, l, c = (df[k].values.astype(float) for k in ("Open", "High", "Low", "Close"))
     ma = pd.Series(c).rolling(DT_MA).mean().values
     # القاعين = قمتين على السعر المقلوب
     O, H, L, C = (o, h, l, c) if d < 0 else (-o, -l, -h, -c)
     n = len(c)
     pv = [i for i in range(DT_W, n - DT_W) if H[i] == H[i - DT_W:i + DT_W + 1].max()]
-    out, busy = [], -1
+    cand = []
     for k, z in enumerate(pv):
         found = None
         for y in pv[max(0, k - 4):k]:
@@ -6050,19 +6050,24 @@ def dt_scan(df, d):
                 break
             if C[i] >= neck:
                 continue
-            if i > busy and i >= DT_MA and C[i] > tgt:
-                end = min(i + DT_MAX, n - 1)
-                ex = C[end]
-                for j in range(i + 1, end + 1):
-                    if H[j] >= top:                    # الوقف أولاً (الأسوأ)، ومع الفجوة على سعر الافتتاح
-                        ex, end = max(top, O[j]), j
-                        break
-                    if L[j] <= tgt:
-                        ex, end = tgt, j
-                        break
-                out.append((i, float(C[i] - ex - SPREAD), bool((c[i] - ma[i]) * d > 0)))
-                busy = end
+            if i >= DT_MA and C[i] > tgt:
+                cand.append((i, float(top), float(tgt)))
             break
+    out, busy = [], -1
+    for i, top, tgt in sorted(cand):                   # حسب وقت الدخول الفعلي: صفقة وحدة بنفس الاتجاه
+        if i <= busy:
+            continue
+        end = min(i + DT_MAX, n - 1)
+        ex, done = C[end], end == i + DT_MAX
+        for j in range(i + 1, end + 1):
+            if H[j] >= top:                            # الوقف أولاً (الأسوأ)، ومع الفجوة على سعر الافتتاح
+                ex, end, done = max(top, O[j]), j, True
+                break
+            if L[j] <= tgt:
+                ex, end, done = tgt, j, True
+                break
+        out.append((i, float(C[i] - ex - SPREAD), bool((c[i] - ma[i]) * d > 0), end, done))
+        busy = end
     return out
 
 
@@ -6102,6 +6107,84 @@ def run_dt_bt(cid):
         reply(cid, f"⛰️ خطأ بالاختبار: {e}")
     finally:
         dt_bt["running"] = False
+
+
+# ---- السجل الصامت: نفس الفكرة على السوق الحي، بلا أي تنبيه وقت الدخول ----
+# كل شي بينحسب من جديد من الشموع (ما في حفظ صفقات مفتوحة، ولا بينعرض إنه في صفقة مفتوحة).
+# بيوصل خبر لصاحب البوت بس، وبعد ما تخلص الصفقة. الامتحان: أول 30 صفقة، بلا تعديل على الإعدادات.
+DTL_START = pd.Timestamp("2026-12-27", tz="UTC")
+DTL_GOAL = 30
+dtl = {"seen": None, "bar": None}
+
+
+def dtl_closed():
+    """الصفقات اللي دخلت بعد بداية السجل وخلصت (مع الترند بس)، مرتبة حسب وقت الخروج"""
+    if not TD_KEY:
+        raise RuntimeError("بده TWELVEDATA_KEY")
+    now = pd.Timestamp.now(tz="UTC")
+    size = min(5000, max(700, ((now - DTL_START).days + 60) * 12))
+    with _td_lock:
+        df = td_fetch("2h", size=size)
+    df = drop_holiday(df)
+    df = df[df.index >= DTL_START - pd.Timedelta(days=50)]      # بداية ثابتة: نفس النتيجة بكل مرة
+    if len(df) and df.index[-1] + pd.Timedelta(hours=2) > now:
+        df = df[:-1]
+    out = []
+    for d in (-1, 1):
+        for i, usd, trend_ok, end, done in dt_scan(df, d):
+            if done and trend_ok and df.index[i] >= DTL_START:
+                out.append({"d": d, "usd": usd, "entry": float(df["Close"].iloc[i]),
+                            "t0": df.index[i] + pd.Timedelta(hours=2), "t1": df.index[end] + pd.Timedelta(hours=2)})
+    return sorted(out, key=lambda x: (x["t1"], x["t0"]))[:DTL_GOAL]
+
+
+def dtl_text(R):
+    L = ["📓 السجل الصامت — قمتين/قاعين مع الترند 🥇", f"خلص {len(R)} من {DTL_GOAL} صفقة | الأرقام لكل لوت 0.01"]
+    for title, r in (("المجموع", [x["usd"] for x in R]), ("بيع", [x["usd"] for x in R if x["d"] < 0]),
+                     ("شراء", [x["usd"] for x in R if x["d"] > 0])):
+        L.append(f"{title}: {len(r)} صفقة | رابحة {sum(v > 0 for v in r)} | {sum(r):+.1f}$" if r else f"{title}: لسا ما في")
+    if len(R) >= DTL_GOAL:
+        L.append("✅ الامتحان خلص والنتيجة ربح." if sum(x["usd"] for x in R) > 0 else "❌ الامتحان خلص والنتيجة خسارة. منترك الفكرة.")
+    L.append("السجل ما بيقول إذا في صفقة مفتوحة. بعد السبريد، وبلا الرسوم الليلية.")
+    return "\n".join(L)
+
+
+def dtl_step():
+    now = pd.Timestamp.now(tz="UTC")
+    bar = (now - pd.Timedelta(minutes=3)).floor("2h")
+    if now < DTL_START or dtl["bar"] == bar:
+        return
+    journal_load()
+    if not journal["loaded"]:
+        return
+    if dtl["seen"] is None:
+        dtl["seen"] = int((journal["db"].get("dtl") or {}).get("seen") or 0)
+    R = dtl_closed()
+    dtl["bar"] = bar
+    new = [k for k, x in enumerate(R) if x["t1"].timestamp() > dtl["seen"]]
+    for k in new:
+        x = R[k]
+        reply(CHAT, f"📓 خلصت صفقة بالسجل الصامت ({k + 1}/{DTL_GOAL})\n"
+                    f"{'بيع' if x['d'] < 0 else 'شراء'} من {x['entry']:.2f} ← {'ربح ✅' if x['usd'] > 0 else 'خسارة ❌'} {x['usd']:+.2f}$ (لكل 0.01)\n"
+                    f"من {to_local(x['t0']):%d-%m %H:%M} لـ {to_local(x['t1']):%d-%m %H:%M}\n"
+                    "هي صفقة خلصت، مو توصية.")
+    if new:
+        reply(CHAT, dtl_text(R))
+        dtl["seen"] = int(R[-1]["t1"].timestamp())
+        journal["db"]["dtl"] = {"seen": dtl["seen"]}
+        journal_save()
+
+
+def dtl_loop():
+    time.sleep(90)
+    while True:
+        wait = 60
+        try:
+            dtl_step()
+        except Exception as e:
+            print(f"[dtlog] error: {e}", flush=True)
+            wait = 600
+        time.sleep(wait)
 
 
 def num_arg(text, default):
@@ -6184,6 +6267,11 @@ def commands():
                     gk.update(on=False, sig=None)
                     gk_persist()
                     reply(cid, "⏱ عكس الشمعة الكبيرة متوقف ⏸️." + ("\n(في صفقة مفتوحة، سكّرها بنفسك.)" if had else ""))
+                elif text.startswith("/dtlog"):
+                    try:
+                        reply(cid, dtl_text(dtl_closed()))
+                    except Exception as e:
+                        reply(cid, f"📓 خطأ بالسجل: {e}")
                 elif text.startswith("/dtbt"):
                     if dt_bt["running"]:
                         reply(cid, "اختبار القمتين والقاعين شغال، انتظر النتيجة.")
@@ -6419,6 +6507,7 @@ def commands():
                     journal["db"] = {"k": {k: zk() for k in KINDS}, "last": [],
                                      "scalp_open": journal["db"].get("scalp_open"),
                                      "wk_sent": journal["db"].get("wk_sent"),
+                                     "dtl": journal["db"].get("dtl"),
                                      "btc": {"on": btc["on"], "open": (journal["db"].get("btc") or {}).get("open")}}
                     journal["fresh"] = False
                     week_base()
@@ -6668,7 +6757,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/dtbt اختبار القمتين والقاعين مع الترند ⛰️ (ذهب)\n/m30bt اختبار شمعة النص ساعة 🕧 (ذهب + بتكوين)\n/g15bt اختبار صفقات ذهب قصيرة (15 دقيقة) ⏱🥇\n/g15 حالة عكس الشمعة الكبيرة ⏱\n/g15_on /g15_off تشغيل/إيقاف عكس الشمعة الكبيرة\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btc30 حالة البتكوين على النص ساعة 🕧₿\n/btc30_on /btc30_off تشغيل/إيقاف البتكوين على النص ساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/revgbt اختبار الحماية بعد الخسارة 🛡️\n/revg_on /revg_off الحماية بعد الخسارة\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/dtlog السجل الصامت للقمتين والقاعين 📓\n/dtbt اختبار القمتين والقاعين مع الترند ⛰️ (ذهب)\n/m30bt اختبار شمعة النص ساعة 🕧 (ذهب + بتكوين)\n/g15bt اختبار صفقات ذهب قصيرة (15 دقيقة) ⏱🥇\n/g15 حالة عكس الشمعة الكبيرة ⏱\n/g15_on /g15_off تشغيل/إيقاف عكس الشمعة الكبيرة\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btc30 حالة البتكوين على النص ساعة 🕧₿\n/btc30_on /btc30_off تشغيل/إيقاف البتكوين على النص ساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/revgbt اختبار الحماية بعد الخسارة 🛡️\n/revg_on /revg_off الحماية بعد الخسارة\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
@@ -6709,6 +6798,7 @@ except Exception as e:
 threading.Thread(target=loop, daemon=True).start()
 threading.Thread(target=btc_loop, daemon=True).start()
 threading.Thread(target=gk_loop, daemon=True).start()
+threading.Thread(target=dtl_loop, daemon=True).start()
 threading.Thread(target=commands, daemon=True).start()
 threading.Thread(target=keepalive, daemon=True).start()
 threading.Thread(target=holiday_loop, daemon=True).start()
