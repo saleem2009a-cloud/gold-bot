@@ -3488,7 +3488,7 @@ def news_text():
 EXTRA_BASE = ["1829888080", "6195368272", "1714974765"]        # حكيم، خالد الصالح، القلب الحنون (@M7amad983)
 EXTRA = list(dict.fromkeys(EXTRA_BASE + [x.strip() for x in os.getenv("EXTRA_CHATS", "").split(",") if x.strip()]))
 # الأوامر المسموحة للإضافيين (قراءة بس، ما بيقدروا يغيروا إعدادات البوت)
-VIEW_CMDS = ("/sr", "/start", "/id", "/price", "/tawsiya", "/levels", "/cam", "/time", "/bos", "/ict",
+VIEW_CMDS = ("/bias", "/sr", "/start", "/id", "/price", "/tawsiya", "/levels", "/cam", "/time", "/bos", "/ict",
              "/news", "/stats", "/week", "/status")
 asked = set()                                    # الغرباء اللي انبعت عنهم إشعار للمالك
 
@@ -6327,7 +6327,7 @@ def commands():
                                 "\n(إذا في أكتر من شخص افصل بينهن بفاصلة: 111,222)")
                             reply(CHAT, send_owner)
                         continue
-                    if not text.startswith(VIEW_CMDS) or text.startswith("/stats_reset"):
+                    if not (text.startswith(VIEW_CMDS) or text in BIAS_WORDS) or text.startswith("/stats_reset"):
                         reply(cid, "🔒 هالأمر لصاحب البوت بس. المتاح إلك:\n" + " ".join(VIEW_CMDS))
                         continue
                 if text.startswith("/id"):
