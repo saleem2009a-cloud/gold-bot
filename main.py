@@ -153,7 +153,7 @@ _td_lock = threading.Lock()
 _td_calls = []
 
 
-def td_fetch(tdi, symbol="XAU/USD", size=None):
+def td_fetch(tdi, symbol="XAU/USD", size=None, end=None):
     """طلب واحد مع احترام حد 8 طلبات بالدقيقة (نوقف عند 7 للأمان)"""
     now = time.time()
     while _td_calls and now - _td_calls[0] > 60:
@@ -163,7 +163,8 @@ def td_fetch(tdi, symbol="XAU/USD", size=None):
     _td_calls.append(time.time())
     j = requests.get("https://api.twelvedata.com/time_series",
                      params={"symbol": symbol, "interval": tdi, "outputsize": size or TD_SIZE[tdi],
-                             "timezone": "UTC", "order": "asc", "apikey": TD_KEY},
+                             "timezone": "UTC", "order": "asc", "apikey": TD_KEY,
+                             **({"end_date": end} if end else {})},
                      timeout=20).json()
     vals = j.get("values")
     if not vals:
@@ -6213,6 +6214,10 @@ def flip_data(tf):
         df = h1[["Open", "High", "Low", "Close"]]
         if hrs > 1:
             df = df.resample(tf).agg(OHLC).dropna()
+    return flip_clean(df, hrs), src
+
+
+def flip_clean(df, hrs):
     df = drop_holiday(df)
     # شموع الويكند الوهمية: بلشت بعد إغلاق الجمعة 17:00 وخلصت قبل افتتاح الأحد 18:00 (نيويورك)
     a = df.index.tz_convert("America/New_York").tz_localize(None)
@@ -6221,12 +6226,12 @@ def flip_data(tf):
     df = df[~np.asarray(shut) & (df["High"] > df["Low"]).values]
     if len(df) and df.index[-1] + pd.Timedelta(hours=hrs) > pd.Timestamp.now(tz="UTC"):
         df = df[:-1]                                   # الشمعة اللي لسا ما سكّرت
-    return df, src
+    return df
 
 
 def flip_scan(df, d):
     """d=1 مقاومة صارت دعم (شراء)، d=-1 دعم صار مقاومة (بيع).
-    بيرجع [(شمعة الدخول، النتيجة R بعد السبريد)] للصفقات اللي خلصت بس."""
+    بيرجع [(شمعة الدخول، النتيجة R بعد السبريد، المدة بالأيام)] للصفقات اللي خلصت بس."""
     o, h, l, c = (df[k].values.astype(float) for k in ("Open", "High", "Low", "Close"))
     A = atr(df).values
     # البيع = شراء على السعر المقلوب
@@ -6266,7 +6271,7 @@ def flip_scan(df, d):
                 break
         busy = end
         if done:
-            out.append((i, float((ex - C[i] - SPREAD) / sd)))
+            out.append((i, float((ex - C[i] - SPREAD) / sd), (df.index[end] - df.index[i]).total_seconds() / 86400))
     return out
 
 
@@ -6308,6 +6313,64 @@ def run_flip_bt(cid):
         reply(cid, "\n".join(L))
     except Exception as e:
         reply(cid, f"🔃 خطأ بالاختبار: {e}")
+    finally:
+        flip_bt["running"] = False
+
+
+# ---- نفس فليب الـ4 ساعات على سنين أقدم، ما شافها /flipbt (31-12-2026: 50 صفقة، +0.64R، من 5/2024) ----
+FL_CUT = pd.Timestamp("2024-05-02", tz="UTC")
+
+
+def flip_old_data():
+    """شموع 4 ساعات قبل FL_CUT: لحد 10000 شمعة على طلبين"""
+    if not TD_KEY:
+        raise RuntimeError("بده TWELVEDATA_KEY")
+    parts, end = [], FL_CUT
+    for k in range(2):
+        try:
+            with _td_lock:
+                d = td_fetch("4h", size=5000, end=f"{end:%Y-%m-%d %H:%M:%S}")
+        except Exception as e:
+            if not parts:
+                raise
+            print(f"[flipold] {e}", flush=True)        # ما في بيانات أقدم: منكمّل باللي عنا
+            break
+        d = d[d.index < end]
+        if d.empty:
+            break
+        parts.insert(0, d)
+        end = d.index[0]
+    if not parts:
+        raise RuntimeError("المصدر ما عنده بيانات قبل 5/2024")
+    return flip_clean(pd.concat(parts), 4)
+
+
+def run_flip_old(cid):
+    try:
+        reply(cid, "⏳ اختبار فليب الـ4 ساعات على السنين الأقدم (قبل 5/2024)... ممكن ياخد دقيقتين.")
+        df = flip_old_data()
+        if len(df) < FL_MA + 300:
+            raise RuntimeError(f"البيانات القديمة قليلة ({len(df)} شمعة)")
+        mid = FL_MA + (len(df) - FL_MA) // 2
+        B_, S_ = flip_scan(df, 1), flip_scan(df, -1)
+        A_ = sorted(B_ + S_)
+        txt, ok = flip_line("فليب على مستويات 4 ساعات", A_, mid)
+        L = ["🕰️ نتيجة الفليب على السنين الأقدم 🥇", f"بعد السبريد {SPREAD}$ | الهدف 2R | نفس الإعدادات بلا أي تعديل", "", txt]
+        for t_, r in (("شراء", [x[1] for x in B_]), ("بيع", [x[1] for x in S_])):
+            L.append(f"   {t_}: {len(r)} صفقة | {sum(r):+.1f}R")
+        years = {}
+        for x in A_:
+            years.setdefault(df.index[x[0]].year, []).append(x[1])
+        L += ["", "حسب السنة:"] + [f"   {y}: {len(r)} صفقة | {sum(r):+.1f}R" for y, r in sorted(years.items())]
+        if A_:
+            L.append(f"مدة الصفقة بالمتوسط: {sum(x[2] for x in A_) / len(A_):.1f} يوم")
+        L += [f"البيانات: {df.index[0]:%Y-%m-%d} ← {df.index[-1]:%Y-%m-%d} (Twelve Data)", "",
+              ("✅ نجح كمان على السنين الأقدم (≥20 صفقة + ربح بالنصين). الخطوة الجاية: إشارات ديمو بس."
+               if ok else "❌ ما نجح على السنين الأقدم حسب قاعدتك. منتركه بلا تعديل."),
+              "هاد اختبار بس، ما بيبعت توصيات. الرسوم الليلية مو محسوبة."]
+        reply(cid, "\n".join(L))
+    except Exception as e:
+        reply(cid, f"🕰️ خطأ بالاختبار: {str(e)[:200]}")
     finally:
         flip_bt["running"] = False
 
@@ -6488,6 +6551,12 @@ def commands():
                         reply(cid, dtl_text(dtl_closed()))
                     except Exception as e:
                         reply(cid, f"📓 خطأ بالسجل: {e}")
+                elif text.startswith("/flipold"):
+                    if flip_bt["running"]:
+                        reply(cid, "اختبار الفليب شغال، انتظر النتيجة.")
+                    else:
+                        flip_bt["running"] = True
+                        threading.Thread(target=run_flip_old, args=(cid,), daemon=True).start()
                 elif text.startswith("/flipbt"):
                     if flip_bt["running"]:
                         reply(cid, "اختبار الفليب شغال، انتظر النتيجة.")
@@ -6982,7 +7051,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/dtlog السجل الصامت للقمتين والقاعين 📓\n/dtbt اختبار القمتين والقاعين مع الترند ⛰️ (ذهب)\n/flipbt اختبار الفليب (دعم ↔ مقاومة) على H1 وH4 🔃 (ذهب)\n/m30bt اختبار شمعة النص ساعة 🕧 (ذهب + بتكوين)\n/g15bt اختبار صفقات ذهب قصيرة (15 دقيقة) ⏱🥇\n/g15 حالة عكس الشمعة الكبيرة ⏱\n/g15_on /g15_off تشغيل/إيقاف عكس الشمعة الكبيرة\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btc30 حالة البتكوين على النص ساعة 🕧₿\n/btc30_on /btc30_off تشغيل/إيقاف البتكوين على النص ساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/revgbt اختبار الحماية بعد الخسارة 🛡️\n/revg_on /revg_off الحماية بعد الخسارة\n/bias الانحياز: صاعد أو هابط أو محايد 🧭 (ذهب + بتكوين)\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/dtlog السجل الصامت للقمتين والقاعين 📓\n/dtbt اختبار القمتين والقاعين مع الترند ⛰️ (ذهب)\n/flipbt اختبار الفليب (دعم ↔ مقاومة) على H1 وH4 🔃 (ذهب)\n/flipold فليب 4 ساعات على سنين أقدم 🕰️ (ذهب)\n/m30bt اختبار شمعة النص ساعة 🕧 (ذهب + بتكوين)\n/g15bt اختبار صفقات ذهب قصيرة (15 دقيقة) ⏱🥇\n/g15 حالة عكس الشمعة الكبيرة ⏱\n/g15_on /g15_off تشغيل/إيقاف عكس الشمعة الكبيرة\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btc30 حالة البتكوين على النص ساعة 🕧₿\n/btc30_on /btc30_off تشغيل/إيقاف البتكوين على النص ساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/revgbt اختبار الحماية بعد الخسارة 🛡️\n/revg_on /revg_off الحماية بعد الخسارة\n/bias الانحياز: صاعد أو هابط أو محايد 🧭 (ذهب + بتكوين)\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
