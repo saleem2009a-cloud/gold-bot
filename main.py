@@ -1521,7 +1521,7 @@ ORB_WIN = 3 * 60                  # الإشارة لازم تطلع خلال 3 
 ORB_MAXBARS = 16                  # أقصى مدة للصفقة: 4 ساعات
 ORB_RMIN = float(os.getenv("ORB_RMIN", "0.5"))   # أقل عرض للنطاق (ATR M15)
 ORB_RMAX = float(os.getenv("ORB_RMAX", "3.0"))   # أعرض من هيك = ستوب كبير، منتجاهل
-orb = {"brk": os.getenv("ORB_BRK", "0") == "1", "fail": os.getenv("ORB_FAIL", "1") == "1",  # الاختراق مطفي افتراضياً (11-12: /orbbt خسران بالنصّين)
+orb = {"brk": os.getenv("ORB_BRK", "0") == "1", "fail": os.getenv("ORB_FAIL", "0") == "1",  # الاختراق مطفي (11-12: /orbbt خسران بالنصّين)، والفاشل مطفي 31-12-2026 (/orbold: 713 صفقة، -0.03R، نص1 -0.10R)
        "brk_trend": os.getenv("ORB_BRK_TREND", "1") == "1",       # الاختراق مع الترند بس (افتراضي)
        "fail_trend": os.getenv("ORB_FAIL_TREND", "0") == "1",
        "sent": set(), "open": []}           # open: صفقات ORB المبعوتة، منتابعها لحد ما تسكّر وتنسجل بـ /stats
