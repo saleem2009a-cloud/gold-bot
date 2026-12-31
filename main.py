@@ -3497,7 +3497,7 @@ def news_text():
 EXTRA_BASE = ["1829888080", "6195368272", "1714974765"]        # حكيم، خالد الصالح، القلب الحنون (@M7amad983)
 EXTRA = list(dict.fromkeys(EXTRA_BASE + [x.strip() for x in os.getenv("EXTRA_CHATS", "").split(",") if x.strip()]))
 # الأوامر المسموحة للإضافيين (قراءة بس، ما بيقدروا يغيروا إعدادات البوت)
-VIEW_CMDS = ("/bias", "/sr", "/start", "/id", "/price", "/tawsiya", "/levels", "/cam", "/time", "/bos", "/ict",
+VIEW_CMDS = ("/tw", "/bias", "/sr", "/start", "/id", "/price", "/tawsiya", "/levels", "/cam", "/time", "/bos", "/ict",
              "/news", "/stats", "/week", "/status")
 asked = set()                                    # الغرباء اللي انبعت عنهم إشعار للمالك
 
@@ -7119,10 +7119,10 @@ def my_loop():
         time.sleep(20)
 
 
-# ===================== توصيات تجريبية تلقائية 🧪 (دعم/مقاومة مع الانحياز) — ديمو، لصاحب البوت بس =====================
+# ===================== توصيات تجريبية تلقائية 🧪 (دعم/مقاومة مع الانحياز) — ديمو =====================
 # السعر لمس أقرب دعم بآخر ساعة والانحياز صاعد ← شراء بعد شمعة M15 خضرا فوقه. والعكس عند المقاومة. وقف ورا المستوى، هدف 1.5R، لحد 8 ساعات.
 # ما انفحصت على التاريخ. البوت بيسجّل وبيتابع لحاله. بعد 50 صفقة: إذا المجموع خسران بتنطفى لحالها.
-# بتنبعت لصاحب البوت بس (مو للمشتركين) لحد ما تثبت.
+# بتنبعت لصاحب البوت وللمشتركين (31-12-2026: كلهن على حساب تجريبي، حسب صاحب البوت).
 SRA_GOAL, SRA_RR, SRA_HOURS = 50, 1.5, 8
 sra = {"on": os.getenv("SRA_ON", "1") == "1", "bias": None, "bias_t": 0}
 
@@ -7181,7 +7181,7 @@ def sra_step():
         if wk.weekday() == 6 and wk.hour >= WEEK_HOUR and m["n"] and m.get("wk") != wk.strftime("%m-%d"):
             m["wk"] = wk.strftime("%m-%d")
             journal_save()
-            reply(CHAT, "📅 ملخص الأسبوع\n" + my_text(m, "🧪 التوصيات التجريبية (ديمو)", SRA_GOAL))
+            send("📅 ملخص الأسبوع\n" + my_text(m, "🧪 التوصيات التجريبية (ديمو)", SRA_GOAL))
         if m["open"]:
             x = sra_track(m, m15, now)
             if not x:
@@ -7194,10 +7194,10 @@ def sra_step():
             if stop:
                 m["on"] = False
             journal_save()
-            reply(CHAT, f"🧪 {'✅' if usd > 0 else '❌'} خلصت التوصية التجريبية ({'شراء' if o_['d'] == 1 else 'بيع'}): {x[1]} على {x[0]:.2f}\n"
+            send(f"🧪 {'✅' if usd > 0 else '❌'} خلصت التوصية التجريبية ({'شراء' if o_['d'] == 1 else 'بيع'}): {x[1]} على {x[0]:.2f}\n"
                         f"النتيجة {usd:+.2f}$ (لكل 0.01، بعد السبريد) | صفقة {m['n']} من {SRA_GOAL} | المجموع {m['eq']:+.1f}$")
             if m["n"] == SRA_GOAL:
-                reply(CHAT, my_text(m, "🧪 التوصيات التجريبية (ديمو)", SRA_GOAL) + (
+                send(my_text(m, "🧪 التوصيات التجريبية (ديمو)", SRA_GOAL) + (
                     "\n\n⏹️ خلصت التجربة خسرانة، فطفّيتها متل ما اتفقنا." if stop else "\n\nابعت النتيجة لـ Claude لنقرر الخطوة الجاية."))
             return
         bar = int(_utc_idx(m15)[-2].timestamp())
@@ -7217,12 +7217,11 @@ def sra_step():
         m["open"] = {"d": d, "e": round(px, 2), "sl": round(px - d * risk, 2), "tp": round(px + d * SRA_RR * risk, 2), "t": int(now.timestamp())}
         journal_save()
         o_ = m["open"]
-        reply(CHAT, f"🧪 توصية تجريبية (ديمو) — {'شراء 🟢' if d == 1 else 'بيع 🔴'} ذهب\n"
+        send(f"🧪 توصية تجريبية (ديمو) — {'شراء 🟢' if d == 1 else 'بيع 🔴'} ذهب\n"
                     f"الدخول: {o_['e']:.2f}\n🛑 الوقف: {o_['sl']:.2f}\n🎯 الهدف: {o_['tp']:.2f}\n"
                     f"السبب: الانحياز {'صاعد' if d == 1 else 'هابط'} + ارتداد من {'دعم' if d == 1 else 'مقاومة'} {s_['lv']:.2f}\n"
                     f"الخسارة إذا انضرب الوقف: {risk + SPREAD:.1f}$ على 0.01\n"
-                    f"ما تعمل شي: البوت بيتابعها وبيخبرك بالنتيجة.\n⚠️ فكرة لسا ما ثبتت، ديمو بس. النتائج: /tw"
-                    + (f"\n{HOLI_NOTE}" if holiday() else ""))
+                    f"ما تعمل شي: البوت بيتابعها وبيخبرك بالنتيجة.\n⚠️ فكرة لسا ما ثبتت: حساب تجريبي بس، مو حقيقي. النتائج: /tw")
 
 
 # ---------------- الانحياز (/bias): الاتجاه المتوقع للذهب والبتكوين — معلومات بس ----------------
@@ -7396,11 +7395,12 @@ def commands():
                 elif text.split()[:1] in (["/tw"], ["/tw_on"], ["/tw_off"], ["توصياتي"]):
                     try:
                         m_ = my_db("sra")
-                        if text.startswith(("/tw_on", "/tw_off")):
+                        own = str(cid) == str(CHAT)
+                        if own and text.startswith(("/tw_on", "/tw_off")):
                             m_["on"] = text.startswith("/tw_on")
                             journal_save()
                         reply(cid, my_text(m_, "🧪 التوصيات التجريبية (ديمو)", SRA_GOAL)
-                              + f"\n\nالحالة: {'شغالة ✅ (/tw_off إيقاف)' if m_.get('on', sra['on']) else 'متوقفة ⏸️ (/tw_on تشغيل)'}")
+                              + f"\n\nالحالة: {'شغالة ✅' if m_.get('on', sra['on']) else 'متوقفة ⏸️'}" + (" (/tw_on /tw_off)" if own else ""))
                     except Exception as e:
                         reply(cid, f"🧪 خطأ: {str(e)[:150]}")
                 elif text.startswith("/g15_on"):
@@ -7956,7 +7956,7 @@ def commands():
                                f"افتتاح نيويورك: {('شغال 🗽' + (' (مع الترند بس)' if amd['trend_only'] else '')) if amd['on'] else 'متوقف'}\n"
                                f"سحب السيولة: {('شغال 💧' + (' (مش ضد الترند)' if swp['trend_only'] else '')) if swp['on'] else 'متوقف'}\n"
                                f"القوية: {'شغالة 🚨' if strong_mode['on'] else 'متوقفة'}\n"
-                               f"التجريبية 🧪: {'شغالة (ديمو، إلك بس)' if (journal['db'].get('sra') or {}).get('on', sra['on']) else 'متوقفة'}\n"
+                               f"التجريبية 🧪: {'شغالة (ديمو)' if (journal['db'].get('sra') or {}).get('on', sra['on']) else 'متوقفة'}\n"
                                f"{sdiag_text()}\n"
                                f"المشتركين الإضافيين: {len(EXTRA)}\n"
                                f"ORB: اختراق {('شغال 🏁' + (' (مع الترند)' if orb['brk_trend'] else '')) if orb['brk'] else 'متوقف'}"
