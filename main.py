@@ -6652,11 +6652,11 @@ TO_REQ = 14                                            # 14 × 5000 شمعة M15
 trold = {"running": False}
 
 
-def trold_data(cut=None):
+def trold_data(cut=None, req=None):
     if not TD_KEY:
         raise RuntimeError("بده TWELVEDATA_KEY")
     parts, end = [], cut if cut is not None else TO_CUT
-    for k in range(TO_REQ):
+    for k in range(req or TO_REQ):
         if k:
             time.sleep(12)                             # برا القفل: منترك مجال لطلبات البوت الحي
         d = None
@@ -7135,6 +7135,141 @@ def run_nyema(cid):
         reply(cid, f"₿ خطأ باختبار البتكوين: {str(e)[:200]}")
     finally:
         nyema["running"] = False
+
+
+# ===================== أوردر بلوك بثلاث تأكيدات 🧱: /obbt (فكرة من فيديو، اختبار بس) =====================
+# القواعد تثبتت قبل ما نشوف أي نتيجة (2-1-2027)، على M15، والبيع نفس الشي بالمقلوب:
+# ترند هابط (قمة وقاع أقل) ← سحب سيولة تحت آخر قاع ورجعة فوقه خلال 3 شموع ← اندفاع (شمعة جسمها > ATR) ترك FVG
+# ← إغلاق فوق آخر قمة (CHoCH) خلال 20 شمعة ← رجعة للأوردر بلوك خلال يوم + شمعة خضرا ← شراء على الافتتاح الجاي.
+# الوقف تحت سحب السيولة، الهدف 3R، أقصى مدة يوم (96 شمعة)، صفقة وحدة بنفس الوقت.
+OBK_DAY, OBK_CH, OBK_RR, OBK_REQ = 96, 20, 3.0, 30
+obk = {"running": False}
+
+
+def obk_signals(df, d):
+    """بيرجع [(رقم شمعة الدخول، الوقف)]. الإشارة بتستخدم شموع مسكّرة قبل الدخول بس"""
+    o, h, l, c = (df[x].values.astype(float) for x in ("Open", "High", "Low", "Close"))
+    if d == -1:
+        o, h, l, c = -o, -l, -h, -c                    # البيع = نفس المنطق على السعر المقلوب
+    pc = np.r_[c[0], c[:-1]]
+    a = pd.Series(np.maximum(h - l, np.maximum(abs(h - pc), abs(l - pc)))).rolling(14).mean().values
+    out, ph, pl, st = [], [], [], None
+    for i in range(20, len(c) - 1):
+        q = i - 2                                      # قمة/قاع بيتأكد بعد شمعتين
+        if h[q] > max(h[q - 2], h[q - 1]) and h[q] >= max(h[q + 1], h[i]):
+            ph = ph[-1:] + [h[q]]
+        if l[q] < min(l[q - 2], l[q - 1]) and l[q] <= min(l[q + 1], l[i]):
+            pl = pl[-1:] + [l[q]]
+        if st is None:
+            if len(ph) == 2 and len(pl) == 2 and ph[1] < ph[0] and pl[1] < pl[0] and l[i] < pl[1]:
+                st = {"lev": pl[1], "top": ph[1], "s": i, "low": l[i], "li": i, "ok": c[i] > pl[1], "z": None}
+            continue
+        if st["z"] is None:                            # بعد السحب، ناطرين الكسر
+            if l[i] < st["low"]:
+                st.update(low=l[i], li=i)
+            st["ok"] = st["ok"] or c[i] > st["lev"]
+            if (not st["ok"] and i - st["s"] >= 2) or (st["ok"] and c[i] < st["lev"]) or i - st["s"] > OBK_CH:
+                st = None
+                continue
+            if not st["ok"] or ("br" not in st and c[i] <= st["top"]):
+                continue
+            st.setdefault("br", i)                     # شمعة الكسر
+            mid = next((k - 1 for k in range(st["li"] + 2, i + 1)
+                        if l[k] > h[k - 2] and c[k - 1] - o[k - 1] > a[k - 1]), None)
+            ob = next((k for k in range(mid - 1, st["li"] - 4, -1) if c[k] < o[k]), None) if mid is not None else None
+            if mid is None and i == st["br"]:
+                continue                               # شمعة الكسر نفسها هي الاندفاع: الـ FVG بيبين بعد شمعة
+            if ob is None or h[ob] >= c[i]:
+                st = None
+            else:
+                st.update(z=h[ob], t=i)
+            continue
+        if l[i] < st["low"] or i - st["t"] > OBK_DAY:  # انكسرت المنطقة أو طوّلت
+            st = None
+        elif l[i] <= st["z"] and c[i] > o[i]:
+            out.append((i + 1, float((st["low"] - 0.1 * a[i]) * d)))
+            st = None
+    return out
+
+
+def obk_run(df, cost):
+    """بيرجع [(شمعة الدخول، الاتجاه، R بلا تكلفة، التكلفة بالـR)]"""
+    o, h, l, c = (df[x].values.astype(float) for x in ("Open", "High", "Low", "Close"))
+    S = sorted([(i, 1, x) for i, x in obk_signals(df, 1)] + [(i, -1, x) for i, x in obk_signals(df, -1)])
+    out, busy, n = [], -1, len(c)
+    for i, d, sl in S:
+        e = o[i]
+        risk, cst = (e - sl) * d, cost(e)
+        if i <= busy or risk < 2 * cst or i + OBK_DAY > n:
+            continue
+        tp, R, j = e + d * OBK_RR * risk, None, i
+        for j in range(i, i + OBK_DAY):
+            if (l[j] <= sl) if d == 1 else (h[j] >= sl):   # الوقف أولاً إذا انضربوا الاتنين بنفس الشمعة
+                R = ((min(sl, o[j]) if d == 1 else max(sl, o[j])) - e) * d / risk
+                break
+            if (h[j] >= tp) if d == 1 else (l[j] <= tp):
+                R = OBK_RR
+                break
+        out.append((i, d, float((c[j] - e) * d / risk if R is None else R), float(cst / risk)))
+        busy = j
+    return out
+
+
+def obk_btc_data():
+    """شموع M15 للبتكوين من Coinbase من 2019 (300 شمعة بالطلب)"""
+    out, step = [], pd.Timedelta(minutes=15)
+    a, cut = OB_BTC_FROM, pd.Timestamp.now(tz="UTC").floor("15min")
+    while a < cut:
+        b = min(a + 299 * step, cut - step)
+        for att in range(4):
+            try:
+                j = requests.get(BTC_CB, params={"granularity": 900, "start": a.isoformat(), "end": b.isoformat()},
+                                 headers={"User-Agent": "gold-bot"}, timeout=20).json()
+                if not isinstance(j, list):
+                    raise RuntimeError(str(j)[:150])
+                break
+            except Exception as e:
+                if att == 3:
+                    raise                              # ما منحكم على بيانات مقطوعة
+                print(f"[obbt] coinbase: {e}", flush=True)
+                time.sleep(3 * (att + 1))
+        if j:
+            out.append(np.array([x[:5] for x in j], dtype=float))
+        a = b + step
+        time.sleep(0.2)
+    if not out:
+        raise RuntimeError("Coinbase ما رجّع بيانات")
+    df = pd.DataFrame(np.vstack(out), columns=["t", "Low", "High", "Open", "Close"]).drop_duplicates("t")
+    df.index = pd.to_datetime(df["t"].astype("int64"), unit="s", utc=True)
+    return df[["Open", "High", "Low", "Close"]].sort_index()
+
+
+def obk_text(name, cost_txt, T, idx):
+    L, ok = ob_report(f"🧱 أوردر بلوك بثلاث تأكيدات — {name}\n{cost_txt} | M15 | الهدف 3R | 1R = قد ما بتخاطر بالصفقة",
+                      [(i, d, r - c_) for i, d, r, c_ in T], idx)
+    L += ["", "للمعلومات بس (ما بتغيّر الحكم):",
+          f"   قبل التكلفة: {line([x[2] for x in T])}",
+          f"   لو التكلفة ضعفين: {line([r - 2 * c_ for _, _, r, c_ in T])}", "",
+          "✅ نجح حسب قاعدتك. ابعت النتيجة لـ Claude، والخطوة الجاية ديمو بس." if ok
+          else "❌ ما نجح حسب قاعدتك (20 صفقة وأكتر، وربح بالنصّين بعد التكلفة). منتركها."]
+    return "\n".join(L)
+
+
+def run_obbt(cid):
+    try:
+        reply(cid, "⏳ اختبار الأوردر بلوك بثلاث تأكيدات 🧱 على الذهب والبتكوين. بتوصلك رسالتين، ممكن ياخد 15-30 دقيقة. لا تعيد الأمر.")
+        for name, get, cost, ct in (
+                ("الذهب 🥇", lambda: trold_data(pd.Timestamp.now(tz="UTC").floor("15min"), OBK_REQ), lambda e: SPREAD, f"بعد السبريد {SPREAD}$"),
+                ("البتكوين ₿", obk_btc_data, lambda e: BTC_COST * e, f"بعد تكلفة {BTC_COST * 100:.2f}%")):
+            try:
+                df = get()
+                reply(cid, obk_text(name, ct, obk_run(df, cost), df.index))
+                del df
+                gc.collect()
+            except Exception as e:
+                reply(cid, f"🧱 خطأ باختبار {name}: {str(e)[:200]}")
+    finally:
+        obk["running"] = False
 
 
 # ===================== سجل صفقاتك إنت (ديمو) 📝: /buy /sell /close /my =====================
@@ -8036,8 +8171,14 @@ def commands():
                     else:
                         bt["running"] = True
                         threading.Thread(target=run_scalp_bt, args=(cid,), daemon=True).start()
+                elif text.startswith("/obbt"):
+                    if obk["running"] or nyema["running"] or oldbt["running"] or trold["running"] or bt["running"] or g15o["running"]:
+                        reply(cid, "في اختبار شغال حالياً، انتظر النتيجة وبعدها ابعت /obbt.")
+                    else:
+                        obk["running"] = True
+                        threading.Thread(target=run_obbt, args=(cid,), daemon=True).start()
                 elif text.startswith("/nyema"):
-                    if nyema["running"] or oldbt["running"] or trold["running"] or bt["running"] or g15o["running"]:
+                    if obk["running"] or nyema["running"] or oldbt["running"] or trold["running"] or bt["running"] or g15o["running"]:
                         reply(cid, "في اختبار شغال حالياً، انتظر النتيجة وبعدها ابعت /nyema.")
                     else:
                         nyema["running"] = True
@@ -8363,7 +8504,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n🧪 توصيات تجريبية تلقائية (ديمو): /tw النتائج، /tw_on /tw_off، /acc 1000 حسابك التجريبي (لحساب اللوت)\n🧪₿ نفسها على البتكوين (ديمو): /twb النتائج، /twb_on /twb_off\n🌙₿ البتكوين الليلية (ديمو): /nb النتائج، /nb_on /nb_off\n📝 سجل صفقاتك (ديمو): /buy 3522 شراء مع وقف، /sell 3530 بيع مع وقف، /close إغلاق، /my النتائج\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/dtlog السجل الصامت للقمتين والقاعين 📓 (موقّف)\n/dtbt اختبار القمتين والقاعين مع الترند ⛰️ (ذهب)\n/flipbt اختبار الفليب (دعم ↔ مقاومة) على H1 وH4 🔃 (ذهب)\n/flipold فليب 4 ساعات على سنين أقدم 🕰️ (ذهب)\n/g15old عكس الشمعة الكبيرة ⏱ على فترات أقدم 🕰️ (ذهب)\n/nyema اختبار أول شمعة نيويورك + EMA12 🗽 (ذهب + بتكوين)\n/orbold ORB الفاشل 🔁 لحاله على فترات أقدم 🕰️\n/oldbt البتكوين ₿ وORB الفاشل 🔁 على سنين أقدم 🕰️\n/strongold التوصيات القوية 🚨 على سنين أقدم 🕰️ (ذهب)\n/dtold القمتين والقاعين على سنين أقدم 🕰️ (ذهب)\n/trendold اختبار مع الترند 📈 على فترات أقدم 🕰️ (ذهب)\n/m30bt اختبار شمعة النص ساعة 🕧 (ذهب + بتكوين)\n/g15bt اختبار صفقات ذهب قصيرة (15 دقيقة) ⏱🥇\n/g15 حالة عكس الشمعة الكبيرة ⏱\n/g15_on /g15_off تشغيل/إيقاف عكس الشمعة الكبيرة\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btc30 حالة البتكوين على النص ساعة 🕧₿\n/btc30_on /btc30_off تشغيل/إيقاف البتكوين على النص ساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/revgbt اختبار الحماية بعد الخسارة 🛡️\n/revg_on /revg_off الحماية بعد الخسارة\n/bias الانحياز: صاعد أو هابط أو محايد 🧭 (ذهب + بتكوين)\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/strong_on /strong_off التوصيات القوية 🚨\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n🧪 توصيات تجريبية تلقائية (ديمو): /tw النتائج، /tw_on /tw_off، /acc 1000 حسابك التجريبي (لحساب اللوت)\n🧪₿ نفسها على البتكوين (ديمو): /twb النتائج، /twb_on /twb_off\n🌙₿ البتكوين الليلية (ديمو): /nb النتائج، /nb_on /nb_off\n📝 سجل صفقاتك (ديمو): /buy 3522 شراء مع وقف، /sell 3530 بيع مع وقف، /close إغلاق، /my النتائج\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/dtlog السجل الصامت للقمتين والقاعين 📓 (موقّف)\n/dtbt اختبار القمتين والقاعين مع الترند ⛰️ (ذهب)\n/flipbt اختبار الفليب (دعم ↔ مقاومة) على H1 وH4 🔃 (ذهب)\n/flipold فليب 4 ساعات على سنين أقدم 🕰️ (ذهب)\n/g15old عكس الشمعة الكبيرة ⏱ على فترات أقدم 🕰️ (ذهب)\n/obbt اختبار الأوردر بلوك بثلاث تأكيدات 🧱 (ذهب + بتكوين)\n/nyema اختبار أول شمعة نيويورك + EMA12 🗽 (ذهب + بتكوين)\n/orbold ORB الفاشل 🔁 لحاله على فترات أقدم 🕰️\n/oldbt البتكوين ₿ وORB الفاشل 🔁 على سنين أقدم 🕰️\n/strongold التوصيات القوية 🚨 على سنين أقدم 🕰️ (ذهب)\n/dtold القمتين والقاعين على سنين أقدم 🕰️ (ذهب)\n/trendold اختبار مع الترند 📈 على فترات أقدم 🕰️ (ذهب)\n/m30bt اختبار شمعة النص ساعة 🕧 (ذهب + بتكوين)\n/g15bt اختبار صفقات ذهب قصيرة (15 دقيقة) ⏱🥇\n/g15 حالة عكس الشمعة الكبيرة ⏱\n/g15_on /g15_off تشغيل/إيقاف عكس الشمعة الكبيرة\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btc30 حالة البتكوين على النص ساعة 🕧₿\n/btc30_on /btc30_off تشغيل/إيقاف البتكوين على النص ساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/revgbt اختبار الحماية بعد الخسارة 🛡️\n/revg_on /revg_off الحماية بعد الخسارة\n/bias الانحياز: صاعد أو هابط أو محايد 🧭 (ذهب + بتكوين)\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/strong_on /strong_off التوصيات القوية 🚨\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
