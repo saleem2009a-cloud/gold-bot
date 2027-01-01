@@ -3006,7 +3006,7 @@ def journal_save():
         return
     if journal.get("fresh"):
         db_ = journal["db"]
-        if not db_.get("last") and not db_.get("my") and not db_.get("sra") and not db_.get("srb") and not db_.get("acc") and not any(kn(v) for v in db_["k"].values()):
+        if not db_.get("last") and not db_.get("my") and not db_.get("sra") and not db_.get("srb") and not db_.get("nb") and not db_.get("acc") and not any(kn(v) for v in db_["k"].values()):
             print("[journal] save skipped (fresh empty journal, waiting for a trade or /restore)", flush=True)
             return
         journal["fresh"] = False
@@ -4523,6 +4523,10 @@ def btc_loop():
             b30_step()
         except Exception as e:
             print(f"[btc30] error: {e}", flush=True)
+        try:
+            nb_step()
+        except Exception as e:
+            print(f"[nb] error: {e}", flush=True)
         try:
             srb_step()
         except Exception as e:
@@ -7358,6 +7362,87 @@ def srb_step():
                     + (f"\n{HOLI_NOTE}" if holiday() else ""))
 
 
+# ---------------- البتكوين الليلية 🌙₿ (/nb) — ديمو، لصاحب البوت بس ----------------
+# شراء كل ليلة بعد 17:00 نيويورك (عادة 23:00 ألمانيا، بعد حساب رسوم التبييت)، وإغلاق 23:00 UTC (00:00 شتاءً، 01:00 صيفاً)، وقف 2%.
+# انفحصت 1-1-2027 على شموع ساعة Coinbase من 2-2020 لـ 12-2026: 2500 ليلة، بعد تكلفة 0.03% المتوسط +0.025%، نص1 +32.6%، نص2 +28.9%،
+# أكبر نزول 29%، و2022 و2026 خسرانين. الحكم بعد 60 ليلة: خسران ← بتنطفى لحالها.
+NB_GOAL, NB_STOP = 60, 0.02
+NB_TITLE = "🌙₿ البتكوين الليلية (ديمو)"
+nb = {"on": os.getenv("NB_ON", "1") == "1"}
+
+
+def nb_exit(now):
+    """وقت الإغلاق: أول 23:00 UTC بعد الدخول"""
+    x = now.normalize() + pd.Timedelta(hours=23)
+    return x if now < x else x + pd.Timedelta(days=1)
+
+
+def nb_check(o_, bars, px, now):
+    """(سعر الخروج، السبب) أو None. bars: شموع M15 مسكّرة. الوقف أولاً"""
+    t0, tx = pd.Timestamp(o_["t"], unit="s", tz="UTC"), pd.Timestamp(o_["x"], unit="s", tz="UTC")
+    b = bars[(bars.index >= t0.ceil("15min")) & (bars.index < tx)]
+    hit = b[b["Low"] <= o_["sl"]]
+    if len(hit):
+        return min(o_["sl"], float(hit["Open"].iloc[0])), "انضرب الوقف"
+    if now < tx:
+        return (px, "انضرب الوقف") if px and px <= o_["sl"] else None
+    if px and now - tx <= pd.Timedelta(minutes=15):
+        return px, "خلص الوقت"
+    if len(b) and b.index[-1] >= tx - pd.Timedelta(minutes=15):           # البوت كان واقف وقت الإغلاق: منحسب على سعر الإغلاق
+        return float(b["Close"].iloc[-1]), "خلص الوقت"
+    return (px, "خلص الوقت (متأخر)") if px else None
+
+
+def nb_step():
+    journal_load()
+    if not journal["loaded"]:
+        return
+    m, now = my_db("nb"), pd.Timestamp.now(tz="UTC")
+    o_ = m["open"]
+    if o_:
+        px = btc_live()
+        x = nb_check(o_, btc_get(900, 300, ttl=100), px, now)
+        if not x:
+            return
+        with _my_lock:
+            usd = round((x[0] - o_["e"] - BTC_COST * o_["e"]) * SRB_LOT, 2)
+            my_add(m, usd, local_now().hour)
+            m["open"] = None
+            stop = m["n"] == NB_GOAL and m["eq"] <= 0
+            if stop:
+                m["on"] = False
+            journal_save()
+        reply(CHAT, f"🌙₿ {'✅' if usd > 0 else '❌'} {x[1]}: سكّر صفقة البتكوين الليلية هلأ. السعر {btc_fmt(x[0])}\n"
+                    f"النتيجة {usd:+.2f}$ على 0.01 (بعد التكلفة) | ليلة {m['n']} من {NB_GOAL} | المجموع {m['eq']:+.1f}$")
+        if m["n"] == NB_GOAL:
+            reply(CHAT, my_text(m, NB_TITLE, NB_GOAL, SRB_COST) + (
+                "\n\n⏹️ خلصت التجربة خسرانة، فطفّيتها متل ما اتفقنا." if stop else "\n\nابعت النتيجة لـ Claude. منكمّل ديمو."))
+        return
+    ny = now.tz_convert("America/New_York")
+    day = ny.strftime("%m-%d")
+    if not m.get("on", nb["on"]) or ny.hour != 17 or not 5 <= ny.minute < 20 or m.get("day") == day:
+        return
+    px = btc_live()
+    if not px:
+        return
+    tx = nb_exit(now)
+    with _my_lock:
+        m["day"] = day
+        m["open"] = {"d": 1, "e": round(px, 2), "sl": round(px * (1 - NB_STOP), 2), "tp": None,
+                     "t": int(now.timestamp()), "x": int(tx.timestamp())}
+        journal_save()
+    o_ = m["open"]
+    usd, a_ = (NB_STOP + BTC_COST) * px * SRB_LOT, acc_get(CHAT)
+    reply(CHAT, f"🌙₿ توصية البتكوين الليلية (ديمو) — شراء 🟢\n"
+                f"الدخول: {btc_fmt(o_['e'])} (هلأ)\n🛑 الوقف: {btc_fmt(o_['sl'])}\n"
+                f"⏰ الإغلاق: الساعة {tx.tz_convert('Europe/Berlin'):%H:%M} بتوقيت ألمانيا، ورح ابعتلك وقتها\n"
+                f"📏 الحجم: 0.01 لوت (إذا انضرب الوقف الخسارة حوالي {usd:.1f}$"
+                + (f"، يعني {100 * usd / a_:.1f}% من حسابك" if a_ else "") + ")\n"
+                "حط الوقف على المنصة، ولا تتركها مفتوحة لليوم التاني (رسوم تبييت).\n"
+                "⚠️ حساب تجريبي بس، مو حقيقي. النتائج: /nb | إيقاف: /nb_off"
+                + (f"\n{HOLI_NOTE}" if holiday() else ""))
+
+
 # ---------------- الانحياز (/bias): الاتجاه المتوقع للذهب والبتكوين — معلومات بس ----------------
 BIAS_WORDS = ("انحياز", "الانحياز", "انحيازات", "الانحيازات")
 
@@ -7528,6 +7613,16 @@ def commands():
                         reply(cid, f"📝 خطأ بالسجل: {str(e)[:150]}")
                 elif text.split()[:1] in (["/acc"], ["حسابي"]):
                     reply(cid, acc_set(cid, text))
+                elif text.split()[:1] in (["/nb"], ["/nb_on"], ["/nb_off"]):
+                    try:
+                        m_ = my_db("nb")
+                        if text.startswith(("/nb_on", "/nb_off")):
+                            m_["on"] = text.startswith("/nb_on")
+                            journal_save()
+                        reply(cid, my_text(m_, NB_TITLE, NB_GOAL, SRB_COST)
+                              + f"\n\nالحالة: {'شغالة ✅' if m_.get('on', nb['on']) else 'متوقفة ⏸️'} (/nb_on /nb_off)")
+                    except Exception as e:
+                        reply(cid, f"🌙₿ خطأ: {str(e)[:150]}")
                 elif text.split()[:1] in (["/twb"], ["/twb_on"], ["/twb_off"]):
                     try:
                         m_ = my_db("srb")
@@ -8105,6 +8200,7 @@ def commands():
                                f"القوية: {'شغالة 🚨' if strong_mode['on'] else 'متوقفة'}\n"
                                f"التجريبية 🧪: {'شغالة (ديمو)' if (journal['db'].get('sra') or {}).get('on', sra['on']) else 'متوقفة'}\n"
                                f"تجريبية البتكوين 🧪₿: {'شغالة (ديمو)' if (journal['db'].get('srb') or {}).get('on', srb['on']) else 'متوقفة'}\n"
+                               f"البتكوين الليلية 🌙₿: {'شغالة (ديمو)' if (journal['db'].get('nb') or {}).get('on', nb['on']) else 'متوقفة'}\n"
                                f"{sdiag_text()}\n"
                                f"المشتركين الإضافيين: {len(EXTRA)}\n"
                                f"ORB: اختراق {('شغال 🏁' + (' (مع الترند)' if orb['brk_trend'] else '')) if orb['brk'] else 'متوقف'}"
@@ -8117,7 +8213,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n🧪 توصيات تجريبية تلقائية (ديمو): /tw النتائج، /tw_on /tw_off، /acc 1000 حسابك التجريبي (لحساب اللوت)\n🧪₿ نفسها على البتكوين (ديمو): /twb النتائج، /twb_on /twb_off\n📝 سجل صفقاتك (ديمو): /buy 3522 شراء مع وقف، /sell 3530 بيع مع وقف، /close إغلاق، /my النتائج\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/dtlog السجل الصامت للقمتين والقاعين 📓 (موقّف)\n/dtbt اختبار القمتين والقاعين مع الترند ⛰️ (ذهب)\n/flipbt اختبار الفليب (دعم ↔ مقاومة) على H1 وH4 🔃 (ذهب)\n/flipold فليب 4 ساعات على سنين أقدم 🕰️ (ذهب)\n/g15old عكس الشمعة الكبيرة ⏱ على فترات أقدم 🕰️ (ذهب)\n/orbold ORB الفاشل 🔁 لحاله على فترات أقدم 🕰️\n/oldbt البتكوين ₿ وORB الفاشل 🔁 على سنين أقدم 🕰️\n/strongold التوصيات القوية 🚨 على سنين أقدم 🕰️ (ذهب)\n/dtold القمتين والقاعين على سنين أقدم 🕰️ (ذهب)\n/trendold اختبار مع الترند 📈 على فترات أقدم 🕰️ (ذهب)\n/m30bt اختبار شمعة النص ساعة 🕧 (ذهب + بتكوين)\n/g15bt اختبار صفقات ذهب قصيرة (15 دقيقة) ⏱🥇\n/g15 حالة عكس الشمعة الكبيرة ⏱\n/g15_on /g15_off تشغيل/إيقاف عكس الشمعة الكبيرة\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btc30 حالة البتكوين على النص ساعة 🕧₿\n/btc30_on /btc30_off تشغيل/إيقاف البتكوين على النص ساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/revgbt اختبار الحماية بعد الخسارة 🛡️\n/revg_on /revg_off الحماية بعد الخسارة\n/bias الانحياز: صاعد أو هابط أو محايد 🧭 (ذهب + بتكوين)\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/strong_on /strong_off التوصيات القوية 🚨\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n🧪 توصيات تجريبية تلقائية (ديمو): /tw النتائج، /tw_on /tw_off، /acc 1000 حسابك التجريبي (لحساب اللوت)\n🧪₿ نفسها على البتكوين (ديمو): /twb النتائج، /twb_on /twb_off\n🌙₿ البتكوين الليلية (ديمو): /nb النتائج، /nb_on /nb_off\n📝 سجل صفقاتك (ديمو): /buy 3522 شراء مع وقف، /sell 3530 بيع مع وقف، /close إغلاق، /my النتائج\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/dtlog السجل الصامت للقمتين والقاعين 📓 (موقّف)\n/dtbt اختبار القمتين والقاعين مع الترند ⛰️ (ذهب)\n/flipbt اختبار الفليب (دعم ↔ مقاومة) على H1 وH4 🔃 (ذهب)\n/flipold فليب 4 ساعات على سنين أقدم 🕰️ (ذهب)\n/g15old عكس الشمعة الكبيرة ⏱ على فترات أقدم 🕰️ (ذهب)\n/orbold ORB الفاشل 🔁 لحاله على فترات أقدم 🕰️\n/oldbt البتكوين ₿ وORB الفاشل 🔁 على سنين أقدم 🕰️\n/strongold التوصيات القوية 🚨 على سنين أقدم 🕰️ (ذهب)\n/dtold القمتين والقاعين على سنين أقدم 🕰️ (ذهب)\n/trendold اختبار مع الترند 📈 على فترات أقدم 🕰️ (ذهب)\n/m30bt اختبار شمعة النص ساعة 🕧 (ذهب + بتكوين)\n/g15bt اختبار صفقات ذهب قصيرة (15 دقيقة) ⏱🥇\n/g15 حالة عكس الشمعة الكبيرة ⏱\n/g15_on /g15_off تشغيل/إيقاف عكس الشمعة الكبيرة\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btc30 حالة البتكوين على النص ساعة 🕧₿\n/btc30_on /btc30_off تشغيل/إيقاف البتكوين على النص ساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/revgbt اختبار الحماية بعد الخسارة 🛡️\n/revg_on /revg_off الحماية بعد الخسارة\n/bias الانحياز: صاعد أو هابط أو محايد 🧭 (ذهب + بتكوين)\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/strong_on /strong_off التوصيات القوية 🚨\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
