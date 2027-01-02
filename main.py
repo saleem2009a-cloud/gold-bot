@@ -8040,7 +8040,7 @@ def smc_scan(df, k=3):
             for b in range(a + 1, len(q)):
                 if abs(q[a][1] - q[b][1]) <= tol:
                     out.append(f(q[a][1], q[b][1]))
-    return {"tr": tr, "ev": ev, "idx": df.index, "fvg": fv, "bag": bag, "ob": ob_, "bb": bb, "mb": mb,
+    return {"tr": tr, "ev": ev, "idx": df.index, "a": float(A[-1]), "fvg": fv, "bag": bag, "ob": ob_, "bb": bb, "mb": mb,
             "lh": sorted(live_h.values()), "ll": sorted(live_l.values()), "eqh": eqh, "eql": eql, "fake": fake,
             "last": {t: next((e for e in reversed(ev) if e["k"] == t), None) for t in ("BOS", "CHoCH", "MSS")}}
 
@@ -8062,15 +8062,19 @@ def smc_age(t, mins):
     return "هلق" if m < 15 else (f"قبل {m} دقيقة" if m < 60 else (f"قبل {m / 60:.0f} ساعة" if m < 2880 else f"قبل {m / 1440:.0f} يوم"))
 
 
-def smc_zone(zs, price, f):
+SMC_FAR = 10                                         # ما منعرض مناطق أبعد من 10×ATR عن السعر
+
+
+def smc_zone(zs, price, f, far):
     """أقرب منطقة شراء (تحت السعر أو حواليه) وأقرب منطقة بيع"""
     out = []
     for d, ic in ((1, "🟢"), (-1, "🔴")):
-        c = [z for z in zs if z["d"] == d and (z["bot"] <= price if d == 1 else z["top"] >= price)]
+        c = [z for z in zs if z["d"] == d and (z["bot"] <= price if d == 1 else z["top"] >= price)
+             and max(price - z["top"], z["bot"] - price) <= far]
         if c:
             z = min(c, key=lambda x: max(0.0, price - x["top"] if d == 1 else x["bot"] - price))
             out.append(f"{ic} {f(z['bot'])}-{f(z['top'])}" + (" 📍السعر جواتها" if z["bot"] <= price <= z["top"] else ""))
-    return " | ".join(out) or "ما في"
+    return " | ".join(out) or "ما في قريب"
 
 
 def smc_block(name, h4, m15, price, f):
@@ -8093,9 +8097,9 @@ def smc_block(name, h4, m15, price, f):
         return f"فوق {f(u[0]) if u else 'ما في'} | تحت {f(d[-1]) if d else 'ما في'}"
 
     def eq(s, mn):
-        u, d = [x for x in s["eqh"] if x > price], [x for x in s["eql"] if x < price]
+        u, d = [x for x in s["eqh"] if 0 < x - price <= SMC_FAR * s["a"]], [x for x in s["eql"] if 0 < price - x <= SMC_FAR * s["a"]]
         t = ([f"قمم {f(min(u))}"] if u else []) + ([f"قيعان {f(max(d))}"] if d else [])
-        return " | ".join(t) or "ما في"
+        return " | ".join(t) or "ما في قريب"
 
     def fk(s, mn):
         x = s["fake"]
@@ -8109,10 +8113,10 @@ def smc_block(name, h4, m15, price, f):
         L += two(t, event(k))
     for k, t in (("fvg", "4️⃣ FVG فجوة القيمة العادلة"), ("ob", "5️⃣ OB أوردر بلوك"),
                  ("bb", "6️⃣ BB بلوك الكسر"), ("mb", "7️⃣ MB بلوك التخفيف")):
-        L += two(t, lambda s, mn, k=k: smc_zone(s[k], price, f))
+        L += two(t, lambda s, mn, k=k: smc_zone(s[k], price, f, SMC_FAR * s["a"]))
     L += two("8️⃣ السيولة 💧 (لسا ما انسحبت)", liq)
     L += two("9️⃣ EQH/EQL قمم وقيعان متساوية", eq)
-    L += two("🔟 BAG فجوة كسر ما رجعلها السعر", lambda s, mn: smc_zone(s["bag"], price, f))
+    L += two("🔟 BAG فجوة كسر ما رجعلها السعر", lambda s, mn: smc_zone(s["bag"], price, f, SMC_FAR * s["a"]))
     L += two("1️⃣1️⃣ اختراق وهمي (آخر واحد)", fk)
     c = smc_crt(h4)
     L += ["1️⃣2️⃣ CRT نطاق الشمعة (آخر شمعة H4)",
