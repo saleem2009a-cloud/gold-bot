@@ -3006,7 +3006,7 @@ def journal_save():
         return
     if journal.get("fresh"):
         db_ = journal["db"]
-        if not db_.get("last") and not db_.get("my") and not db_.get("sra") and not db_.get("srb") and not db_.get("nb") and not db_.get("acc") and not any(kn(v) for v in db_["k"].values()):
+        if not db_.get("last") and not db_.get("my") and not db_.get("sra") and not db_.get("srb") and not db_.get("nb") and not db_.get("smg") and not db_.get("smb") and not db_.get("acc") and not any(kn(v) for v in db_["k"].values()):
             print("[journal] save skipped (fresh empty journal, waiting for a trade or /restore)", flush=True)
             return
         journal["fresh"] = False
@@ -4532,6 +4532,10 @@ def btc_loop():
         except Exception as e:
             print(f"[srb] error: {e}", flush=True)
         try:
+            sms_step("smb")
+        except Exception as e:
+            print(f"[sms] btc: {e}", flush=True)
+        try:
             ba_step()
         except Exception as e:
             print(f"[btca] error: {e}", flush=True)
@@ -5949,6 +5953,10 @@ def loop():
                 sra_step()
             except Exception as e:
                 print(f"[sra] error: {e}", flush=True)
+            try:
+                sms_step("smg")
+            except Exception as e:
+                print(f"[sms] gold: {e}", flush=True)
             nb = news_block()
             side = {1: "شراء", -1: "بيع"}.get(r["dir"], "لا اتجاه مشترك D1/H4")
             status["msg"] = (f"سعر {r['price']:.2f} | {side} | قوة {r['score']}"
@@ -8151,6 +8159,242 @@ def smc_send(cid):
             reply(cid, f"{name}: ما قدرت جيب البيانات، جرب بعد شوي.")
 
 
+# ===================== توصيات SMC 🧩 (ذهب + بتكوين) — ديمو، لصاحب البوت بس: /smcs /smc_on /smc_off /smcbt =====================
+# القواعد تثبتت قبل ما نشوف أي نتيجة (2-1-2027)، والبيع نفس الشي بالمقلوب:
+# 1) هيكل H4 صاعد (HTF) 2) على M15: سحب سيولة تحت قاع وإغلاق فوقه (اختراق وهمي) 3) خلال 8 ساعات كسر هيكل لفوق (BOS/CHoCH/MSS)
+# 4) خلال 8 ساعات كمان رجعة للأوردر بلوك أو الـ FVG تبع هالحركة + شمعة خضرا ← شراء.
+# الوقف تحت سحب السيولة، الهدف 2R، أقصى مدة 8 ساعات. /smcbt إذا سقط بسوق بيطفي توصيات هالسوق. والحكم الحي بعد 50 صفقة.
+SMS_GOAL, SMS_RR, SMS_WIN, SMS_MAXA = 50, 2.0, 32, 6.0
+SMS = {"smg": {"name": "الذهب 🥇", "ic": "🧩🥇", "f": lambda x: f"{x:.2f}", "min": 0.0009, "cost": lambda p: SPREAD, "mul": 1.0,
+               "ct": f"بعد سبريد {SPREAD}$"},
+       "smb": {"name": "البتكوين ₿", "ic": "🧩₿", "f": lambda x: btc_fmt(x), "min": 0.003, "cost": lambda p: BTC_COST * p, "mul": SRB_LOT,
+               "ct": SRB_COST}}
+sms = {"on": os.getenv("SMS_ON", "1") == "1", "running": False}
+
+
+def sms_trend(df, k=3):
+    """اتجاه الهيكل بعد إغلاق كل شمعة (1 / -1 / 0)، بنفس منطق خريطة SMC"""
+    H, L, C = (df[x].to_numpy(dtype=float) for x in ("High", "Low", "Close"))
+    hi, lo = (dict(x) for x in _swings(df, k))
+    tr, sh, sl, out = 0, None, None, np.zeros(len(C), dtype=int)
+    for i in range(len(C)):
+        if sh is not None and C[i] > sh:
+            tr, sh = 1, None
+        if sl is not None and C[i] < sl:
+            tr, sl = -1, None
+        sh, sl = hi.get(i - k, sh), lo.get(i - k, sl)
+        out[i] = tr
+    return out
+
+
+def sms_signals(df, h4t, d, k=3):
+    """df شموع M15 مسكّرة، h4t اتجاه H4 المعروف عند إغلاق كل شمعة. بيرجع [(رقم شمعة الإشارة، طرف سحب السيولة، السبب)]"""
+    O, H, L, C = (df[x].to_numpy(dtype=float) for x in ("Open", "High", "Low", "Close"))
+    if d == -1:
+        O, H, L, C = -O, -L, -H, -C                    # البيع = نفس المنطق على السعر المقلوب
+    A = atr(df).to_numpy(dtype=float)
+    hi, lo = (dict(x) for x in _swings(pd.DataFrame({"High": H, "Low": L}), k))
+    sh, live, st, out = None, [], None, []             # live: قيعان ما انسحبت، آخر وحدة هي الأعلى
+    for i in range(k, len(C)):
+        swept = None
+        while live and L[i] < live[-1]:
+            lv = live.pop()
+            if C[i] > lv and swept is None:
+                swept = lv
+        brk = sh is not None and C[i] > sh
+        if st and L[i] < st["ext"]:
+            st = None                                  # انكسر طرف السحب: الفكرة لغت
+        if swept is not None:
+            st = {"i": i, "ext": L[i], "lv": swept, "e": None, "z": []}
+        elif st and st["e"] is None:
+            if i - st["i"] > SMS_WIN:
+                st = None
+            elif brk:
+                st["e"] = i
+                for g in range(st["i"] + 1, i + 1):
+                    if L[g] - H[g - 2] >= 0.25 * A[g]:
+                        st["z"].append((H[g - 2], L[g], "FVG"))
+                ob = next((j for j in range(st["i"] + 1, st["i"] - 6, -1) if 0 <= j < i and C[j] < O[j]), None)
+                if ob is not None:
+                    st["z"].append((L[ob], H[ob], "أوردر بلوك"))
+                st["z"] = [z for z in st["z"] if z[1] < C[i]]
+        elif st:
+            if i - st["e"] > SMS_WIN:
+                st = None
+            else:
+                hit = [z for z in st["z"] if L[i] <= z[1] and C[i] > z[0]]
+                if hit and C[i] > O[i] and h4t[i] == d:
+                    out.append((i, st["ext"] * d, max(hit, key=lambda z: z[1])[2], st["lv"] * d))
+                    st = None
+                elif i == st["e"] + 1 and L[i] - H[i - 2] >= 0.25 * A[i]:
+                    st["z"].append((H[i - 2], L[i], "FVG"))   # الفجوة اللي تركتها شمعة الكسر نفسها
+        if brk:
+            sh = None
+        sh = hi.get(i - k, sh)
+        if i - k in lo:
+            live.append(lo[i - k])
+    return out
+
+
+def sms_h4(m15, h4):
+    """اتجاه H4 عند إغلاق كل شمعة M15، من شموع H4 المسكّرة بس"""
+    t = np.r_[0, sms_trend(h4)]
+    return t[(h4.index + pd.Timedelta(hours=4)).searchsorted(m15.index + pd.Timedelta(minutes=15), side="right")]
+
+
+def sms_risk(e, ext, d, a, cf):
+    """مسافة الوقف أو None إذا الصفقة ما بتنفع"""
+    r = (e - (ext - d * 0.1 * a)) * d
+    if r <= 0:
+        return None
+    mn = cf["min"] * e
+    return None if r > SMS_MAXA * a and r > mn else max(r, mn)
+
+
+def sms_run(df, cf):
+    """الاختبار: [(شمعة الدخول، الاتجاه، R بلا تكلفة، التكلفة بالـR)]، الدخول على افتتاح الشمعة الجاية"""
+    o, h, l, c = (df[x].to_numpy(dtype=float) for x in ("Open", "High", "Low", "Close"))
+    A, n = atr(df).to_numpy(dtype=float), len(df)
+    ht = sms_h4(df, df.resample("4h").agg(OHLC).dropna())
+    S = sorted((i, d, x) for d in (1, -1) for i, x, _, _ in sms_signals(df, ht, d))
+    out, free = [], df.index[0]
+    for q, d, ext in S:
+        i = q + 1
+        if i >= n or df.index[i] < free:
+            continue
+        e = o[i]
+        risk = sms_risk(e, ext, d, A[q], cf)
+        end = df.index[i] + pd.Timedelta(hours=SRA_HOURS)
+        k = int(df.index.searchsorted(end))
+        if risk is None or k >= n:
+            continue
+        sl, tp, R, j = e - d * risk, e + d * SMS_RR * risk, None, i
+        for j in range(i, k):
+            if (l[j] <= sl) if d == 1 else (h[j] >= sl):   # الوقف أولاً إذا انضربوا الاتنين بنفس الشمعة
+                R = ((min(sl, o[j]) if d == 1 else max(sl, o[j])) - e) * d / risk
+                break
+            if (h[j] >= tp) if d == 1 else (l[j] <= tp):
+                R = SMS_RR
+                break
+        out.append((i, d, float((c[j] - e) * d / risk if R is None else R), float(cf["cost"](e) / risk)))
+        free = df.index[j] + pd.Timedelta(minutes=75)      # ساعة راحة بعد كل صفقة، متل الحي
+    return out
+
+
+def sms_title(key):
+    return f"{SMS[key]['ic']} توصيات SMC على {SMS[key]['name']} (ديمو)"
+
+
+def sms_step(key):
+    cf = SMS[key]
+    journal_load()
+    if not journal["loaded"]:
+        return
+    now, gold = pd.Timestamp.now(tz="UTC"), key == "smg"
+    m = my_db(key)
+    if not m["open"] and not m.get("on", sms["on"]):
+        return
+    if gold:
+        if market_closed(now) or snap.get("m15") is None or snap.get("h1") is None:
+            return
+        raw = snap["m15"]
+        px = float(raw["Close"].iloc[-1])
+    else:
+        px = btc_live()
+        if not px:
+            return
+        raw = srb_m15(px)
+    f, mul = cf["f"], cf["mul"]
+    with _my_lock:
+        m = my_db(key)
+        if m["open"]:
+            x = sra_track(m, raw, now)
+            if not x:
+                return
+            o_ = m["open"]
+            usd = round(((x[0] - o_["e"]) * o_["d"] - cf["cost"](o_["e"])) * mul, 2)
+            my_add(m, usd, local_now().hour)
+            m["open"], m["x"] = None, int(now.timestamp())
+            stop = m["n"] == SMS_GOAL and m["eq"] <= 0
+            if stop:
+                m["on"] = False
+            journal_save()
+            reply(CHAT, f"{cf['ic']} {'✅' if usd > 0 else '❌'} خلصت توصية SMC ({'شراء' if o_['d'] == 1 else 'بيع'}): {x[1]} على {f(x[0])}\n"
+                        f"النتيجة {usd:+.2f}$ (لكل 0.01، {cf['ct']}) | صفقة {m['n']} من {SMS_GOAL} | المجموع {m['eq']:+.1f}$")
+            if m["n"] == SMS_GOAL:
+                reply(CHAT, my_text(m, sms_title(key), SMS_GOAL, cf["ct"]) + (
+                    "\n\n⏹️ خلصت التجربة خسرانة، فطفّيتها." if stop else "\n\nابعت النتيجة لـ Claude لنقرر الخطوة الجاية."))
+            return
+        bar = int(now.floor("15min").timestamp()) - 900        # آخر شمعة مسكّرة
+        if m.get("bar") == bar or now.timestamp() - m.get("x", 0) < 3600 or news_block(now) or (gold and not live_ok(now)):
+            return
+        if gold:
+            m15 = sr_clean(get("15m", "10d", ttl=170))
+            m15 = m15[m15.index + pd.Timedelta(minutes=15) <= now]
+            h1 = sr_clean(snap["h1"])
+        else:
+            m15, h1 = btc_get(900, 900, ttl=100), btc_get(3600, 1200, ttl=240)
+        if len(m15) < 200 or int(m15.index[-1].timestamp()) != bar:
+            return                                             # الشمعة لسا ما وصلت من المصدر، منعيد بالفحص الجاي
+        m["bar"] = bar
+        h4t, a = sms_h4(m15, closed_h4(h1)), float(atr(m15).iloc[-1])
+        s_ = next(((d, *x[1:]) for d in (1, -1) for x in sms_signals(m15, h4t, d)[-1:] if x[0] == len(m15) - 1), None)
+        if not s_:
+            return
+        d, ext, why, lv = s_
+        risk = sms_risk(px, ext, d, a, cf)
+        if risk is None:
+            return
+        m["open"] = {"d": d, "e": round(px, 2), "sl": round(px - d * risk, 2), "tp": round(px + d * SMS_RR * risk, 2), "t": int(now.timestamp())}
+        journal_save()
+        o_, usd = m["open"], (risk + cf["cost"](px)) * mul
+        reply(CHAT, f"{cf['ic']} توصية SMC (ديمو) — {'شراء 🟢' if d == 1 else 'بيع 🔴'} {cf['name']}\n"
+                    f"الدخول: {f(o_['e'])}\n🛑 الوقف: {f(o_['sl'])}\n🎯 الهدف: {f(o_['tp'])}\n"
+                    f"السبب: H4 {'صاعد' if d == 1 else 'هابط'} + سحب سيولة {'تحت' if d == 1 else 'فوق'} {f(lv)} + كسر هيكل + رجعة لـ {why}\n"
+                    f"الخسارة إذا انضرب الوقف: {usd:.1f}$ على 0.01\n{acc_line(CHAT, usd)}\n"
+                    f"المدة لحد {SRA_HOURS} ساعات، والبوت بيخبرك بالنتيجة.\n"
+                    "⚠️ فكرة لسا ما ثبتت: حساب تجريبي بس، مو حقيقي. النتائج: /smcs | إيقاف: /smc_off"
+                    + (f"\n{HOLI_NOTE}" if holiday() else ""))
+
+
+def sms_cmd(text):
+    if text.startswith(("/smc_on", "/smc_off")):
+        for k in SMS:
+            my_db(k)["on"] = text.startswith("/smc_on")
+        journal_save()
+    return "\n\n━━━━━━━━━━\n\n".join(
+        my_text(my_db(k), sms_title(k), SMS_GOAL, SMS[k]["ct"])
+        + f"\nالحالة: {'شغالة ✅' if my_db(k).get('on', sms['on']) else 'متوقفة ⏸️'}" for k in SMS) + "\n\n/smc_on /smc_off | الاختبار: /smcbt"
+
+
+def run_smcbt(cid):
+    try:
+        reply(cid, "⏳ اختبار توصيات SMC 🧩 على السنين القديمة، ذهب وبتكوين. بتوصلك رسالتين، ممكن ياخد 15-30 دقيقة. لا تعيد الأمر.")
+        for key, get_ in (("smg", lambda: trold_data(pd.Timestamp.now(tz="UTC").floor("15min"), OBK_REQ)), ("smb", obk_btc_data)):
+            cf = SMS[key]
+            try:
+                df = get_()
+                T = sms_run(df, cf)
+                L, ok = ob_report(f"🧩 توصيات SMC — {cf['name']}\n{cf['ct']} | M15 مع H4 | الهدف {SMS_RR:.0f}R",
+                                  [(i, d, r - c_) for i, d, r, c_ in T], df.index)
+                L += ["", "للمعلومات بس (ما بتغيّر الحكم):", f"   قبل التكلفة: {line([x[2] for x in T])}",
+                      f"   لو التكلفة ضعفين: {line([r - 2 * c_ for _, _, r, c_ in T])}", ""]
+                if ok:
+                    L.append("✅ نجح حسب قاعدتك. التوصيات بتكمّل ديمو. ابعت النتيجة لـ Claude.")
+                else:
+                    with _my_lock:
+                        my_db(key)["on"] = False
+                        journal_save()
+                    L.append(f"❌ ما نجح حسب قاعدتك ← طفّيت توصيات SMC على {cf['name']}.")
+                reply(cid, "\n".join(L))
+                del df
+                gc.collect()
+            except Exception as e:
+                reply(cid, f"🧩 خطأ باختبار {cf['name']}: {str(e)[:200]}")
+    finally:
+        sms["running"] = False
+
+
 def num_arg(text, default):
     """الرقم من الأمر: يقبل /backtest 600 و /backtest_600 و /backtest600 والأرقام العربية ٦٠٠"""
     m = re.search(r"\d+", re.sub(r"@\S+", " ", text))   # تجاهل اسم البوت إذا فيه أرقام
@@ -8510,19 +8754,19 @@ def commands():
                         bt["running"] = True
                         threading.Thread(target=run_scalp_bt, args=(cid,), daemon=True).start()
                 elif text.startswith("/ngbt"):
-                    if ngbt["running"] or obk["running"] or nyema["running"] or oldbt["running"] or trold["running"] or bt["running"] or g15o["running"]:
+                    if sms["running"] or ngbt["running"] or obk["running"] or nyema["running"] or oldbt["running"] or trold["running"] or bt["running"] or g15o["running"]:
                         reply(cid, "في اختبار شغال حالياً، انتظر النتيجة وبعدها ابعت /ngbt.")
                     else:
                         ngbt["running"] = True
                         threading.Thread(target=run_ngbt, args=(cid,), daemon=True).start()
                 elif text.startswith("/obbt"):
-                    if ngbt["running"] or obk["running"] or nyema["running"] or oldbt["running"] or trold["running"] or bt["running"] or g15o["running"]:
+                    if sms["running"] or ngbt["running"] or obk["running"] or nyema["running"] or oldbt["running"] or trold["running"] or bt["running"] or g15o["running"]:
                         reply(cid, "في اختبار شغال حالياً، انتظر النتيجة وبعدها ابعت /obbt.")
                     else:
                         obk["running"] = True
                         threading.Thread(target=run_obbt, args=(cid,), daemon=True).start()
                 elif text.startswith("/nyema"):
-                    if ngbt["running"] or obk["running"] or nyema["running"] or oldbt["running"] or trold["running"] or bt["running"] or g15o["running"]:
+                    if sms["running"] or ngbt["running"] or obk["running"] or nyema["running"] or oldbt["running"] or trold["running"] or bt["running"] or g15o["running"]:
                         reply(cid, "في اختبار شغال حالياً، انتظر النتيجة وبعدها ابعت /nyema.")
                     else:
                         nyema["running"] = True
@@ -8768,6 +9012,17 @@ def commands():
                 elif text.startswith("/bias") or text.strip() in BIAS_WORDS:
                     reply(cid, "⏳ عم احسب الانحياز...")
                     reply(cid, bias_text())
+                elif text.startswith("/smcbt"):
+                    if sms["running"] or ngbt["running"] or obk["running"] or nyema["running"] or oldbt["running"] or trold["running"] or bt["running"] or g15o["running"]:
+                        reply(cid, "في اختبار شغال حالياً، انتظر النتيجة وبعدها ابعت /smcbt.")
+                    else:
+                        sms["running"] = True
+                        threading.Thread(target=run_smcbt, args=(cid,), daemon=True).start()
+                elif text.startswith(("/smcs", "/smc_on", "/smc_off")):
+                    try:
+                        reply(cid, sms_cmd(text))
+                    except Exception as e:
+                        reply(cid, f"🧩 خطأ: {str(e)[:150]}")
                 elif text.startswith("/smc") or text.strip() in SMC_WORDS:
                     reply(cid, "⏳ عم ارسم خريطة SMC...")
                     smc_send(cid)
@@ -8851,7 +9106,7 @@ def commands():
                                f"آخر فحص: {status['msg']} (قبل {int(time.time() - status.get('t', time.time()))} ثانية)"
                                f"{' ⚠️ الفحص التلقائي واقف!' if time.time() - status.get('t', time.time()) > 600 else ''}{t}")
                 elif text.startswith("/start"):
-                    reply(cid, "أهلاً! الأوامر:\n🧪 توصيات تجريبية تلقائية (ديمو): /tw النتائج، /tw_on /tw_off، /acc 1000 حسابك التجريبي (لحساب اللوت)\n🧪₿ نفسها على البتكوين (ديمو): /twb النتائج، /twb_on /twb_off\n🌙₿ البتكوين الليلية (ديمو): /nb النتائج، /nb_on /nb_off\n📝 سجل صفقاتك (ديمو): /buy 3522 شراء مع وقف، /sell 3530 بيع مع وقف، /close إغلاق، /my النتائج\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/dtlog السجل الصامت للقمتين والقاعين 📓 (موقّف)\n/dtbt اختبار القمتين والقاعين مع الترند ⛰️ (ذهب)\n/flipbt اختبار الفليب (دعم ↔ مقاومة) على H1 وH4 🔃 (ذهب)\n/flipold فليب 4 ساعات على سنين أقدم 🕰️ (ذهب)\n/g15old عكس الشمعة الكبيرة ⏱ على فترات أقدم 🕰️ (ذهب)\n/ngbt اختبار الذهب بالليل 🌏 (شراء 01:00 ← بيع 08:00)\n/obbt اختبار الأوردر بلوك 🧱 وFVG جوا الأوردر بلوك 🧲 (ذهب + بتكوين)\n/nyema اختبار أول شمعة نيويورك + EMA12 🗽 (ذهب + بتكوين)\n/orbold ORB الفاشل 🔁 لحاله على فترات أقدم 🕰️\n/oldbt البتكوين ₿ وORB الفاشل 🔁 على سنين أقدم 🕰️\n/strongold التوصيات القوية 🚨 على سنين أقدم 🕰️ (ذهب)\n/dtold القمتين والقاعين على سنين أقدم 🕰️ (ذهب)\n/trendold اختبار مع الترند 📈 على فترات أقدم 🕰️ (ذهب)\n/m30bt اختبار شمعة النص ساعة 🕧 (ذهب + بتكوين)\n/g15bt اختبار صفقات ذهب قصيرة (15 دقيقة) ⏱🥇\n/g15 حالة عكس الشمعة الكبيرة ⏱\n/g15_on /g15_off تشغيل/إيقاف عكس الشمعة الكبيرة\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btc30 حالة البتكوين على النص ساعة 🕧₿\n/btc30_on /btc30_off تشغيل/إيقاف البتكوين على النص ساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/revgbt اختبار الحماية بعد الخسارة 🛡️\n/revg_on /revg_off الحماية بعد الخسارة\n/bias الانحياز: صاعد أو هابط أو محايد 🧭 (ذهب + بتكوين)\n/smc خريطة SMC كاملة: BOS, CHoCH, MSS, FVG, OB, BB, MB, CRT 🧩 (ذهب + بتكوين)\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/strong_on /strong_off التوصيات القوية 🚨\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
+                    reply(cid, "أهلاً! الأوامر:\n🧩 توصيات SMC ديمو (ذهب + بتكوين): /smcs النتائج، /smc_on /smc_off، /smcbt الاختبار\n🧪 توصيات تجريبية تلقائية (ديمو): /tw النتائج، /tw_on /tw_off، /acc 1000 حسابك التجريبي (لحساب اللوت)\n🧪₿ نفسها على البتكوين (ديمو): /twb النتائج، /twb_on /twb_off\n🌙₿ البتكوين الليلية (ديمو): /nb النتائج، /nb_on /nb_off\n📝 سجل صفقاتك (ديمو): /buy 3522 شراء مع وقف، /sell 3530 بيع مع وقف، /close إغلاق، /my النتائج\n/tawsiya تحليل كامل\n/d1 حالة الكسر اليومي 📈 (ذهب + بتكوين)\n/d1_on /d1_off تشغيل/إيقاف الكسر اليومي\n/d1bt اختبار الكسر اليومي\n/dtlog السجل الصامت للقمتين والقاعين 📓 (موقّف)\n/dtbt اختبار القمتين والقاعين مع الترند ⛰️ (ذهب)\n/flipbt اختبار الفليب (دعم ↔ مقاومة) على H1 وH4 🔃 (ذهب)\n/flipold فليب 4 ساعات على سنين أقدم 🕰️ (ذهب)\n/g15old عكس الشمعة الكبيرة ⏱ على فترات أقدم 🕰️ (ذهب)\n/ngbt اختبار الذهب بالليل 🌏 (شراء 01:00 ← بيع 08:00)\n/obbt اختبار الأوردر بلوك 🧱 وFVG جوا الأوردر بلوك 🧲 (ذهب + بتكوين)\n/nyema اختبار أول شمعة نيويورك + EMA12 🗽 (ذهب + بتكوين)\n/orbold ORB الفاشل 🔁 لحاله على فترات أقدم 🕰️\n/oldbt البتكوين ₿ وORB الفاشل 🔁 على سنين أقدم 🕰️\n/strongold التوصيات القوية 🚨 على سنين أقدم 🕰️ (ذهب)\n/dtold القمتين والقاعين على سنين أقدم 🕰️ (ذهب)\n/trendold اختبار مع الترند 📈 على فترات أقدم 🕰️ (ذهب)\n/m30bt اختبار شمعة النص ساعة 🕧 (ذهب + بتكوين)\n/g15bt اختبار صفقات ذهب قصيرة (15 دقيقة) ⏱🥇\n/g15 حالة عكس الشمعة الكبيرة ⏱\n/g15_on /g15_off تشغيل/إيقاف عكس الشمعة الكبيرة\n/btc حالة البتكوين ₿\n/btc_on /btc_off تشغيل/إيقاف توصيات البتكوين\n/btcbt اختبار البتكوين على سنة\n/btcsmcbt اختبار SMC للبتكوين (OB/FVG/سيولة/BOS) 🧩\n/btcsmc_on /btcsmc_off فلتر SMC للبتكوين\n/btcsmce_on /btcsmce_off دخول SMC للبتكوين\n/btcf حالة البتكوين السريع ⚡₿ (M15)\n/btcf_on /btcf_off تشغيل/إيقاف البتكوين السريع\n/btcfbt اختبار البتكوين السريع\n/btch حالة البتكوين على الساعة ⏱₿\n/btch_on /btch_off تشغيل/إيقاف البتكوين على الساعة\n/btchbt اختبار البتكوين على الساعة\n/btc30 حالة البتكوين على النص ساعة 🕧₿\n/btc30_on /btc30_off تشغيل/إيقاف البتكوين على النص ساعة\n/btcsr مستويات البتكوين 🧱₿\n/btca_on /btca_off تنبيهات مستويات البتكوين 🔔₿\n/price السعر\n/levels قمة ونص وقاع شمعة امبارح\n/time التحليل الزمني (دورات D1/H4/H1 + أوقات الحركة)\n/cyc_on /cyc_off تنبيه بداية كل دورة زمنية جديدة\n/kz_on /kz_off تنبيه بداية كيل زون لندن ونيويورك\n/timef_on /timef_off فلتر الوقت الميت\n/bos جودة كسر الهيكل (قاع محمي ولا لا)\n/bosf_on /bosf_off فلتر الكسر الضعيف\n/revgbt اختبار الحماية بعد الخسارة 🛡️\n/revg_on /revg_off الحماية بعد الخسارة\n/bias الانحياز: صاعد أو هابط أو محايد 🧭 (ذهب + بتكوين)\n/smc خريطة SMC كاملة: BOS, CHoCH, MSS, FVG, OB, BB, MB, CRT 🧩 (ذهب + بتكوين)\n/sr الدعوم والمقاومات وأماكن السيولة 🧱💧\n/cam مستويات كامارلا لليوم\n/cam_on /cam_off تنبيهات كامارلا\n/spr_on /spr_off إشارات Spring/Upthrust على S3/R3\n/springbt اختبار Spring/Upthrust\n/amd_on /amd_off إشارات افتتاح نيويورك 🗽 (تلاعب ← توسع)\n/amdbt اختبار نمط افتتاح نيويورك\n/orb_on /orb_off إشارات ORB لندن ونيويورك 🏁\n/orbbt اختبار ORB\n/swp_on /swp_off إشارات سحب السيولة 💧\n/sweepbt اختبار سحب السيولة\n/ai قراءة السوق بالذكاء الاصطناعي مع الأخبار\n/backtest 180 اختبار الاستراتيجية على التاريخ\n/calib 4193.5 معايرة السعر على منصتك\n/auto_on /auto_off\n/scalp_on /scalp_off\n/ict وضع السوق حسب ICT (سيولة + Kill Zone)\n/ict_on /ict_off صفقات ICT 🎯\n/strong_on /strong_off التوصيات القوية 🚨\n/fast_on /fast_off التوصيات السريعة ⚡\n/scalpbt مقارنة الشروط الحالية مع الأخف\n/loose_on /loose_off شروط أخف = صفقات أكتر\n/range_on /range_off تداول النطاق\n/news الأخبار القوية هذا الأسبوع\n/news_on /news_off فلتر الأخبار (مع تقرير بعد كل خبر)\n/trail_on /trail_off وقف متحرك بعد الهدف 1\n/week ملخص الأسبوع لحد هلأ (التقرير الكامل بيوصل كل أحد 20:00)\n/allday_on /allday_off توصيات على مدار الساعة\n/stats نتائج التوصيات\n/stats_reset تصفير السجل\n/status")
         except Exception as e:
             status["msg"] = f"cmd error: {e}"
             print(f"[commands] error: {e}", flush=True)
