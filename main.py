@@ -3500,7 +3500,7 @@ def news_text():
 EXTRA_BASE = ["1829888080", "6195368272", "1714974765"]        # حكيم، خالد الصالح، القلب الحنون (@M7amad983)
 EXTRA = list(dict.fromkeys(EXTRA_BASE + [x.strip() for x in os.getenv("EXTRA_CHATS", "").split(",") if x.strip()]))
 # الأوامر المسموحة للإضافيين (قراءة بس، ما بيقدروا يغيروا إعدادات البوت)
-VIEW_CMDS = ("/tw", "/acc", "حسابي", "/bias", "/sr", "/start", "/id", "/price", "/tawsiya", "/levels", "/cam", "/time", "/bos", "/ict",
+VIEW_CMDS = ("/smcs", "/smc", "/tw", "/acc", "حسابي", "/bias", "/sr", "/start", "/id", "/price", "/tawsiya", "/levels", "/cam", "/time", "/bos", "/ict",
              "/news", "/stats", "/week", "/status")
 asked = set()                                    # الغرباء اللي انبعت عنهم إشعار للمالك
 
@@ -8159,7 +8159,7 @@ def smc_send(cid):
             reply(cid, f"{name}: ما قدرت جيب البيانات، جرب بعد شوي.")
 
 
-# ===================== توصيات SMC 🧩 (ذهب + بتكوين) — ديمو، لصاحب البوت بس: /smcs /smc_on /smc_off /smcbt =====================
+# ===================== توصيات SMC 🧩 (ذهب + بتكوين) — ديمو، لصاحب البوت وللمشتركين: /smcs /smc_on /smc_off /smcbt =====================
 # القواعد تثبتت قبل ما نشوف أي نتيجة (2-1-2027)، والبيع نفس الشي بالمقلوب:
 # 1) هيكل H4 صاعد (HTF) 2) على M15: سحب سيولة تحت قاع وإغلاق فوقه (اختراق وهمي) 3) خلال 8 ساعات كسر هيكل لفوق (BOS/CHoCH/MSS)
 # 4) خلال 8 ساعات كمان رجعة للأوردر بلوك أو الـ FVG تبع هالحركة + شمعة خضرا ← شراء.
@@ -8285,6 +8285,12 @@ def sms_title(key):
     return f"{SMS[key]['ic']} توصيات SMC على {SMS[key]['name']} (ديمو)"
 
 
+def sms_all(fn):
+    """لصاحب البوت وللمشتركين (2-1-2027: طلبها صاحب البوت، وكلهن على حساب تجريبي). fn(cid) = النص"""
+    for c_ in [CHAT] + [x for x in EXTRA if x != str(CHAT)]:
+        reply(c_, fn(c_))
+
+
 def sms_step(key):
     cf = SMS[key]
     journal_load()
@@ -8319,10 +8325,10 @@ def sms_step(key):
             if stop:
                 m["on"] = False
             journal_save()
-            reply(CHAT, f"{cf['ic']} {'✅' if usd > 0 else '❌'} خلصت توصية SMC ({'شراء' if o_['d'] == 1 else 'بيع'}): {x[1]} على {f(x[0])}\n"
+            sms_all(lambda _: f"{cf['ic']} {'✅' if usd > 0 else '❌'} خلصت توصية SMC ({'شراء' if o_['d'] == 1 else 'بيع'}): {x[1]} على {f(x[0])}\n"
                         f"النتيجة {usd:+.2f}$ (لكل 0.01، {cf['ct']}) | صفقة {m['n']} من {SMS_GOAL} | المجموع {m['eq']:+.1f}$")
             if m["n"] == SMS_GOAL:
-                reply(CHAT, my_text(m, sms_title(key), SMS_GOAL, cf["ct"]) + (
+                sms_all(lambda _: my_text(m, sms_title(key), SMS_GOAL, cf["ct"]) + (
                     "\n\n⏹️ خلصت التجربة خسرانة، فطفّيتها." if stop else "\n\nابعت النتيجة لـ Claude لنقرر الخطوة الجاية."))
             return
         bar = int(now.floor("15min").timestamp()) - 900        # آخر شمعة مسكّرة
@@ -8348,23 +8354,23 @@ def sms_step(key):
         m["open"] = {"d": d, "e": round(px, 2), "sl": round(px - d * risk, 2), "tp": round(px + d * SMS_RR * risk, 2), "t": int(now.timestamp())}
         journal_save()
         o_, usd = m["open"], (risk + cf["cost"](px)) * mul
-        reply(CHAT, f"{cf['ic']} توصية SMC (ديمو) — {'شراء 🟢' if d == 1 else 'بيع 🔴'} {cf['name']}\n"
+        sms_all(lambda c_: f"{cf['ic']} توصية SMC (ديمو) — {'شراء 🟢' if d == 1 else 'بيع 🔴'} {cf['name']}\n"
                     f"الدخول: {f(o_['e'])}\n🛑 الوقف: {f(o_['sl'])}\n🎯 الهدف: {f(o_['tp'])}\n"
                     f"السبب: H4 {'صاعد' if d == 1 else 'هابط'} + سحب سيولة {'تحت' if d == 1 else 'فوق'} {f(lv)} + كسر هيكل + رجعة لـ {why}\n"
-                    f"الخسارة إذا انضرب الوقف: {usd:.1f}$ على 0.01\n{acc_line(CHAT, usd)}\n"
+                    f"الخسارة إذا انضرب الوقف: {usd:.1f}$ على 0.01\n{acc_line(c_, usd)}\n"
                     f"المدة لحد {SRA_HOURS} ساعات، والبوت بيخبرك بالنتيجة.\n"
-                    "⚠️ فكرة لسا ما ثبتت: حساب تجريبي بس، مو حقيقي. النتائج: /smcs | إيقاف: /smc_off"
+                    "⚠️ فكرة لسا ما ثبتت: حساب تجريبي بس، مو حقيقي. النتائج: /smcs"
                     + (f"\n{HOLI_NOTE}" if holiday() else ""))
 
 
-def sms_cmd(text):
-    if text.startswith(("/smc_on", "/smc_off")):
+def sms_cmd(text, own=True):
+    if own and text.startswith(("/smc_on", "/smc_off")):
         for k in SMS:
             my_db(k)["on"] = text.startswith("/smc_on")
         journal_save()
     return "\n\n━━━━━━━━━━\n\n".join(
         my_text(my_db(k), sms_title(k), SMS_GOAL, SMS[k]["ct"])
-        + f"\nالحالة: {'شغالة ✅' if my_db(k).get('on', sms['on']) else 'متوقفة ⏸️'}" for k in SMS) + "\n\n/smc_on /smc_off | الاختبار: /smcbt"
+        + f"\nالحالة: {'شغالة ✅' if my_db(k).get('on', sms['on']) else 'متوقفة ⏸️'}" for k in SMS) + ("\n\n/smc_on /smc_off | الاختبار: /smcbt" if own else "")
 
 
 def run_smcbt(cid):
@@ -8444,7 +8450,7 @@ def commands():
                                 "\n(إذا في أكتر من شخص افصل بينهن بفاصلة: 111,222)")
                             reply(CHAT, send_owner)
                         continue
-                    if not (text.startswith(VIEW_CMDS) or text in BIAS_WORDS) or text.startswith("/stats_reset"):
+                    if not (text.startswith(VIEW_CMDS) or text in BIAS_WORDS) or text.startswith(("/stats_reset", "/smcbt", "/smc_on", "/smc_off")):
                         reply(cid, "🔒 هالأمر لصاحب البوت بس. المتاح إلك:\n" + " ".join(VIEW_CMDS))
                         continue
                 if text.startswith("/id"):
@@ -9020,7 +9026,7 @@ def commands():
                         threading.Thread(target=run_smcbt, args=(cid,), daemon=True).start()
                 elif text.startswith(("/smcs", "/smc_on", "/smc_off")):
                     try:
-                        reply(cid, sms_cmd(text))
+                        reply(cid, sms_cmd(text, str(cid) == str(CHAT)))
                     except Exception as e:
                         reply(cid, f"🧩 خطأ: {str(e)[:150]}")
                 elif text.startswith("/smc") or text.strip() in SMC_WORDS:
